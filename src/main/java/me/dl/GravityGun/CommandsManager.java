@@ -45,6 +45,26 @@ public class CommandsManager {
                             return 1;
                         }))
 
+                        .then(Commands.literal("debug")
+                        .requires(source -> source.getSender().hasPermission("gravity-gun.debug"))
+                        .then(Commands.literal("place_all_rotation_blocks")
+                        .executes(ctx -> {
+                            CommandSender sender = ctx.getSource().getSender();
+                            if (!(sender instanceof Player player)) {
+                                sender.sendMessage(lang.getMessage(lang.serverLanguage, "message.console-cant-use-command", "[GG] Console can't use this command"));
+                                return 0;
+                            }
+
+                            List<org.bukkit.Material> placed = GravityGun.manager.placeAllRotationBlocks(player);
+                            sender.sendMessage("[GG] Placed " + placed.size()
+                                    + " rotation-capable block samples in empty spaces. Occupied positions were skipped.");
+                            for (int start = 0; start < placed.size(); start += 8) {
+                                sender.sendMessage(String.join(", ", placed.subList(start, Math.min(start + 8, placed.size()))
+                                        .stream().map(Enum::name).toList()));
+                            }
+                            return placed.size();
+                        })))
+
                         // Config reload
                         .then(Commands.literal("reload")
                         .requires(source -> source.getSender().hasPermission("gravity-gun.reload"))

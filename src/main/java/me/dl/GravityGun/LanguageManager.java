@@ -22,16 +22,19 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.logging.Level;
 
 public class LanguageManager implements Listener {
     private final GravityGun plugin;
     private final MiniMessage miniMessage = MiniMessage.miniMessage();
 
-    private final Map<String, FileConfiguration> languageCache = new HashMap<>();
+    private final Map<String, FileConfiguration> languageCache = new ConcurrentHashMap<>();
+    private final Set<String> pendingLanguageDownloads = ConcurrentHashMap.newKeySet();
 
     private final String GITHUB_BASE_URL = "https://raw.githubusercontent.com/DL-03/GravityGun/langs/";
     public String serverLanguage = "en_us"; // Устанавливаем значение по умолчанию сразу
@@ -54,9 +57,16 @@ public class LanguageManager implements Listener {
 
         prepareInternalResource(DEFAULT_LANGUAGE);
 
-        loadOrDownloadSync(serverLanguage);
+        checkAndLoadLocalFile(serverLanguage);
+        if (isLangOutdated(serverLanguage)) {
+            loadOrDownloadAsync(serverLanguage);
+        }
+
         if (!serverLanguage.equals(DEFAULT_LANGUAGE)) {
-            loadOrDownloadSync(DEFAULT_LANGUAGE);
+            checkAndLoadLocalFile(DEFAULT_LANGUAGE);
+            if (isLangOutdated(DEFAULT_LANGUAGE)) {
+                loadOrDownloadAsync(DEFAULT_LANGUAGE);
+            }
         }
 
         for (Player player : Bukkit.getOnlinePlayers()) {
@@ -90,6 +100,9 @@ public class LanguageManager implements Listener {
         if (langName == null || languageCache.containsKey(langName)) return;
 
         File file = new File(plugin.getDataFolder(), "langs/" + langName + ".yml");
+        if (!file.exists()) {
+            prepareInternalResource(langName);
+        }
         if (file.exists()) {
             languageCache.put(langName, YamlConfiguration.loadConfiguration(file));
         }
@@ -104,78 +117,92 @@ public class LanguageManager implements Listener {
         return config.getInt("version", 0) < REQUIRED_LANG_VERSION;
     }
 
-    private void loadOrDownloadSync(String langName) {
-        if (langName == null) return;
-        File file = new File(plugin.getDataFolder(), "langs/" + langName + ".yml");
-
-        if (!file.exists()) {
-            prepareInternalResource(langName);
-        }
-
-        if (!file.exists() || isLangOutdated(langName)) {
-            downloadLanguageSync(langName, file);
-        }
-
-        if (file.exists()) {
-            languageCache.put(langName, YamlConfiguration.loadConfiguration(file));
-        }
-    }
-
     private void loadOrDownloadAsync(String langName) {
-        if (langName == null) return;
+        if (langName == null || !pendingLanguageDownloads.add(langName)) return;
+
         CompletableFuture.runAsync(() -> {
-            File file = new File(plugin.getDataFolder(), "langs/" + langName + ".yml");
+            try {
+                File file = new File(plugin.getDataFolder(), "langs/" + langName + ".yml");
+                if (file.exists() && !isLangOutdated(langName)) return;
 
-            if (!file.exists()) {
-                prepareInternalResource(langName);
-                if (file.exists()) {
-                    Bukkit.getScheduler().runTask(plugin, () -> {
-                        if (!languageCache.containsKey(langName)) {
-                            languageCache.put(langName, YamlConfiguration.loadConfiguration(file));
-                        }
-                    });
+                if (!downloadLanguage(langName, file)) return;
+
+                FileConfiguration config = YamlConfiguration.loadConfiguration(file);
+                if (plugin.isEnabled()) {
+                    Bukkit.getScheduler().runTask(plugin, () -> languageCache.put(langName, config));
                 }
-            }
-
-            if (!file.exists() || isLangOutdated(langName)) {
-                downloadLanguageSync(langName, file);
-
-                if (file.exists()) {
-                    Bukkit.getScheduler().runTask(plugin, () -> {
-                        languageCache.put(langName, YamlConfiguration.loadConfiguration(file));
-                    });
-                }
+            } catch (Exception e) {
+                plugin.getLogger().log(Level.WARNING, "Unable to load language pack '" + langName + "'.", e);
+            } finally {
+                pendingLanguageDownloads.remove(langName);
             }
         });
     }
 
-    private void downloadLanguageSync(String langName, File localFile) {
-        String versionFolder = getVersionFolder();
-        String remotePath = versionFolder + "/" + langName + ".yml";
+    private boolean downloadLanguage(String langName, File localFile) {
+        String remotePath = getVersionFolder() + "/" + langName + ".yml";
+        HttpURLConnection connection = null;
+        File temporaryFile = null;
 
         try {
             URL url = URI.create(GITHUB_BASE_URL + remotePath).toURL();
-            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
+            connection = (HttpURLConnection) url.openConnection();
             connection.setConnectTimeout(3000);
             connection.setReadTimeout(3000);
 
-            if (connection.getResponseCode() == HttpURLConnection.HTTP_OK) {
-                try (InputStream in = connection.getInputStream()) {
-                    Files.copy(in, localFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                    plugin.getLogger().info("Language pack updated from GitHub: " + langName);
-                }
+            int responseCode = connection.getResponseCode();
+            if (responseCode != HttpURLConnection.HTTP_OK) {
+                plugin.getLogger().warning("Unable to download language pack '" + langName
+                        + "' from GitHub (HTTP " + responseCode + "); using the local fallback.");
+                return false;
             }
-        } catch (Exception ignored) {}
+
+            File languageDirectory = localFile.getParentFile();
+            Files.createDirectories(languageDirectory.toPath());
+            temporaryFile = Files.createTempFile(languageDirectory.toPath(), langName + "-", ".tmp").toFile();
+
+            try (InputStream in = connection.getInputStream()) {
+                Files.copy(in, temporaryFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            FileConfiguration downloadedConfig = YamlConfiguration.loadConfiguration(temporaryFile);
+            if (downloadedConfig.getInt("version", 0) < REQUIRED_LANG_VERSION) {
+                plugin.getLogger().warning("Downloaded language pack '" + langName
+                        + "' is outdated; using the local fallback.");
+                return false;
+            }
+
+            try {
+                Files.move(temporaryFile.toPath(), localFile.toPath(),
+                        StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (java.nio.file.AtomicMoveNotSupportedException e) {
+                Files.move(temporaryFile.toPath(), localFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            plugin.getLogger().info("Language pack updated from GitHub: " + langName);
+            return true;
+        } catch (Exception e) {
+            plugin.getLogger().log(Level.WARNING,
+                    "Unable to download language pack '" + langName + "'; using the local fallback.", e);
+            return false;
+        } finally {
+            if (connection != null) connection.disconnect();
+            if (temporaryFile != null && temporaryFile.exists() && !temporaryFile.delete()) {
+                plugin.getLogger().warning("Unable to remove temporary language file: " + temporaryFile);
+            }
+        }
     }
 
     private void prepareInternalResource(String langName) {
         File file = new File(plugin.getDataFolder(), "langs/" + langName + ".yml");
         if (!file.exists()) {
-            try {
-                if (plugin.getResource("langs/" + langName + ".yml") != null) {
+            try (InputStream resource = plugin.getResource("langs/" + langName + ".yml")) {
+                if (resource != null) {
                     plugin.saveResource("langs/" + langName + ".yml", false);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception e) {
+                plugin.getLogger().log(Level.WARNING, "Unable to prepare bundled language pack '" + langName + "'.", e);
+            }
         }
     }
 

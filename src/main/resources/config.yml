@@ -1,5 +1,7 @@
 version: 1
 
+debug: false # Log extra details about held block displays and restored block entities
+
 language: "en_us" # en_us, en_gb, ru_ru, uk_ua
 
 item:
@@ -17,6 +19,8 @@ mechanics:
 
   hold:
     max-time: 0.0
+    display-items:
+      enabled: true # Hold dropped items as displays and preserve native projectile models
     distance:
       min: 1.0
       max: 8.0
@@ -24,6 +28,15 @@ mechanics:
 
   launch:
     power: 2.0
+
+  release:
+    momentum:
+      enabled: true       # Inherit player movement and camera-turn momentum
+      multiplier: 1.0     # Momentum strength on release and launch
+      max-speed: 1.5       # Maximum added momentum in blocks per tick
+
+effects:
+  enabled: true           # Toggle gravity gun and block-impact particle effects
 
 limits:
   entities:
@@ -44,6 +57,8 @@ limits:
       - BEDROCK
       - END_PORTAL_FRAME
       - COMMAND_BLOCK
+      - CHAIN_COMMAND_BLOCK
+      - REPEATING_COMMAND_BLOCK
       - STRUCTURE_BLOCK
       - JIGSAW
       - BARRIER

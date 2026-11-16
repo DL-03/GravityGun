@@ -29,6 +29,7 @@ public class UpdateChecker implements Listener {
 
     public UpdateChecker(JavaPlugin plugin, String githubRepo) {
         this.plugin = plugin;
+        this.plugin.getServer().getPluginManager().registerEvents(this, this.plugin);
         lang = GravityGun.langManager;
         this.currentVersion = plugin.getPluginMeta().getVersion();
         this.githubRepo = githubRepo;
@@ -124,8 +125,8 @@ public class UpdateChecker implements Listener {
     public void onPlayerJoin(PlayerJoinEvent event) {
         Player player = event.getPlayer();
 
-        // Если доступно обновление и зашедший игрок имеет права администратора
-        if (isUpdateAvailable && player.hasPermission("gravity-gun.admin")) {
+        // Если доступно обновление и зашедший игрок имеет права администратора или является оператором сервера
+        if (isUpdateAvailable && (player.hasPermission("gravity-gun.admin") || player.isOp())) {
             // Отправляем красивое сообщение в чат через 3 секунды после входа
 
             Bukkit.getScheduler().runTaskLater(plugin, () -> {

@@ -6,3 +6,7 @@ prefix: gg
 authors: [DL]
 website: "https://github.com/DL-03/GravityGun"
 api-version: '1.21.11'
+permissions:
+  gravity-gun.debug:
+    description: Allows use of GravityGun debug commands
+    default: op

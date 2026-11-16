@@ -3,7 +3,15 @@ package me.dl.GravityGun;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import org.bstats.bukkit.Metrics;
 import org.bukkit.Bukkit;
+import org.bukkit.configuration.ConfigurationSection;
+import org.bukkit.configuration.MemorySection;
+import org.bukkit.configuration.file.FileConfiguration;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
+import java.io.File;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 
 public final class GravityGun extends JavaPlugin {
     private static GravityGun instance;
@@ -20,6 +28,7 @@ public final class GravityGun extends JavaPlugin {
     public void onEnable() {
         instance = this;
         saveDefaultConfig();
+        updateMissingConfigDefaults();
 
         metrics = new Metrics(this, bStats_pluginId);
 
@@ -48,8 +57,49 @@ public final class GravityGun extends JavaPlugin {
 
     public void reload() {
         reloadConfig();
+        updateMissingConfigDefaults();
         langManager.reload();
         manager.reload();
+    }
+
+    /**
+     * Copies every setting from the bundled default configuration that is
+     * missing in the user's config file, then persists the result. Existing
+     * values are never overwritten, so users keep their custom settings.
+     */
+    public void updateMissingConfigDefaults() {
+        InputStream defaultsStream = getResource("config.yml");
+        if (defaultsStream == null) return;
+        YamlConfiguration defaults = YamlConfiguration.loadConfiguration(new InputStreamReader(defaultsStream, StandardCharsets.UTF_8));
+        YamlConfiguration config = YamlConfiguration.loadConfiguration(new File(getDataFolder(), "config.yml"));
+        if (mergeMissingDefaults(defaults, config, "")) {
+            try {
+                ((YamlConfiguration) config).save(new File(getDataFolder(), "config.yml"));
+            } catch (java.io.IOException exception) {
+                // Ignored: the in-memory copy is already updated for the current session.
+            }
+            Bukkit.getConsoleSender().sendMessage(org.bukkit.ChatColor.GOLD
+                    + "[GG] Added missing default configuration options to config.yml");
+        }
+    }
+
+    private boolean mergeMissingDefaults(ConfigurationSection defaults, MemorySection config, String path) {
+        boolean changed = false;
+        for (String key : defaults.getKeys(false)) {
+            String fullPath = path.isEmpty() ? key : path + "." + key;
+            Object defaultValue = defaults.get(key);
+            if (defaultValue instanceof ConfigurationSection defaultSection) {
+                if (config.getConfigurationSection(fullPath) == null) {
+                    config.createSection(fullPath);
+                    changed = true;
+                }
+                changed |= mergeMissingDefaults(defaultSection, config, fullPath);
+            } else if (config.get(fullPath) == null) {
+                config.set(fullPath, defaultValue);
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     public static GravityGun getInstance() { return instance; }
