@@ -19,6 +19,7 @@ mechanics:
 
   hold:
     max-time: 0.0
+    display-interpolation-duration: 2 # Teleport interpolation duration in ticks for held display objects; 0 disables it
     display-items:
       enabled: true # Hold dropped items as displays and preserve native projectile models
     distance:

@@ -14,7 +14,6 @@ import org.joml.Vector3f;
 import org.bukkit.*;
 import org.bukkit.block.Banner;
 import org.bukkit.block.Beacon;
-import org.bukkit.block.Bell;
 import org.bukkit.block.Block;
 import org.bukkit.block.BlockFace;
 import org.bukkit.block.BlockState;
@@ -42,6 +41,7 @@ import org.bukkit.block.data.type.Door;
 import org.bukkit.block.sign.Side;
 import org.bukkit.block.sign.SignSide;
 import org.bukkit.block.structure.StructureRotation;
+import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.*;
 import org.bukkit.entity.ItemDisplay.ItemDisplayTransform;
@@ -73,19 +73,24 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 public class Manager implements Listener {
+    private static final int DISPLAY_TELEPORT_DURATION = 2;
+    private static final Set<String> FALLING_VISUAL_TEST_BLOCK_NAMES = Set.of(
+            "BELL", "BEACON", "BEEHIVE", "BEE_NEST", "CAMPFIRE",
+            "CHISELED_BOOKSHELF", "CONDUIT", "CRAFTER", "DECORATED_POT",
+            "ENCHANTING_TABLE", "JUKEBOX", "LECTERN", "SOUL_CAMPFIRE",
+            "SPAWNER", "VAULT");
     private final Material MATERIAL = Material.CROSSBOW;
     private final MiniMessage mm = MiniMessage.miniMessage();
     private final GravityGun plugin;
     private final LanguageManager lang;
-
-    List<Material> dangerousFallingBlock = List.of(Material.ANVIL, Material.CHIPPED_ANVIL, Material.DAMAGED_ANVIL, Material.POINTED_DRIPSTONE);
-    List<Material> ignoreChangeFallingBlock = List.of(Material.SAND, Material.RED_SAND, Material.GRAVEL, Material.ANVIL, Material.CHIPPED_ANVIL, Material.DAMAGED_ANVIL, Material.POINTED_DRIPSTONE);
+    private final BlockStateService blockStateService;
 
     // Параметры механики
     private String configName;
     private double range, pull_range, pull_force, launch_power;
     private double hold_distance_min, hold_distance_max, hold_distance_step;
     private double grab_cooldown, hold_max_time;
+    private int hold_display_interpolation_duration;
     private double momentum_multiplier, momentum_max_speed;
     private boolean momentum_enabled, effects_enabled, display_items_enabled;
     private boolean debug_enabled;
@@ -123,7 +128,6 @@ public class Manager implements Listener {
     private final Map<Player, HeldDisplayCapture> heldDisplayCaptures = new HashMap<>();
     private final Map<Player, AbstractArrow.PickupStatus> heldArrowPickupStatuses = new HashMap<>();
     private final Map<UUID, PendingArrowPickupRestore> pendingArrowPickupRestores = new HashMap<>();
-    private final Map<UUID, FallingBlockGroup> fallingBlockGroups = new HashMap<>();
     private final Map<UUID, Location> trackedImpactLocations = new HashMap<>();
     private final Map<UUID, Boolean> originalGravity = new HashMap<>();
     private final Map<UUID, Boolean> originalCollectable = new HashMap<>();
@@ -131,7 +135,7 @@ public class Manager implements Listener {
     private final Map<Player, Long> playerLastMissSound = new HashMap<>();
     private final Map<Player, Long> playerGrabTime = new HashMap<>();
     private final Map<UUID, Long> invulnerableEntities = new HashMap<>();
-    private final Set<UUID> restoredFallingBlocks = ConcurrentHashMap.newKeySet();
+    private final FallingBlockService fallingBlockService;
 
     private static final BlockFace[] HORIZONTAL_FACES = {
             BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST
@@ -167,27 +171,6 @@ public class Manager implements Listener {
 
         private PendingArrowPickupRestore(AbstractArrow.PickupStatus pickupStatus) {
             this.pickupStatus = pickupStatus;
-        }
-    }
-
-    private static final class BlockPart {
-        private final int x;
-        private final int y;
-        private final int z;
-        private final String blockData;
-        private final String inventoryData;
-        private final String extraData;
-        private final boolean itemDisplay;
-
-        private BlockPart(int x, int y, int z, String blockData, String inventoryData,
-                          String extraData, boolean itemDisplay) {
-            this.x = x;
-            this.y = y;
-            this.z = z;
-            this.blockData = blockData;
-            this.inventoryData = inventoryData;
-            this.extraData = extraData;
-            this.itemDisplay = itemDisplay;
         }
     }
 
@@ -266,16 +249,6 @@ public class Manager implements Listener {
         }
     }
 
-    private static final class FallingBlockGroup {
-        private final List<BlockPart> parts;
-        private final List<FallingBlock> entities;
-
-        private FallingBlockGroup(List<BlockPart> parts, List<FallingBlock> entities) {
-            this.parts = parts;
-            this.entities = entities;
-        }
-    }
-
     public static <K, V> K getKeyByValue(Map<K, V> map, V value) {
         for (Map.Entry<K, V> entry : map.entrySet()) {
             if (Objects.equals(entry.getValue(), value)) {
@@ -289,6 +262,10 @@ public class Manager implements Listener {
         this.plugin = GravityGun.getInstance();
         this.plugin.getServer().getPluginManager().registerEvents(this, this.plugin);
         this.lang = GravityGun.langManager;
+        this.blockStateService = new BlockStateService(plugin, this::debug, this::createDisplayItem);
+        this.fallingBlockService = new FallingBlockService(plugin, blockStateService,
+                this::createFallingVisual, this::trackImpact,
+                trackedImpactLocations::remove, this::spawnBlockImpact);
         reload();
         startTickTask();
     }
@@ -314,6 +291,8 @@ public class Manager implements Listener {
         this.hold_distance_max = config.getDouble("mechanics.hold.distance.max", 8.0);
         this.hold_distance_step = config.getDouble("mechanics.hold.distance.step", 1.0);
         this.hold_max_time = config.getDouble("mechanics.hold.max-time", 0.0);
+        this.hold_display_interpolation_duration = Math.max(0,
+                Math.min(59, config.getInt("mechanics.hold.display-interpolation-duration", DISPLAY_TELEPORT_DURATION)));
         this.momentum_enabled = config.getBoolean("mechanics.release.momentum.enabled", true);
         this.momentum_multiplier = clamp(config.getDouble("mechanics.release.momentum.multiplier", 1.0), 0.0, 3.0);
         this.momentum_max_speed = clamp(config.getDouble("mechanics.release.momentum.max-speed", 1.5), 0.0, 4.0);
@@ -430,6 +409,10 @@ public class Manager implements Listener {
         }
     }
 
+
+
+
+
     private void spawnBlockImpact(Location location, Block block) {
         if (!effects_enabled || location == null || block == null) return;
         if (block.getType().isAir() || block.isReplaceable()) {
@@ -531,6 +514,7 @@ public class Manager implements Listener {
             task_i = (task_i >= 5.0F) ? 0.0F : task_i + 1.0F;
             task_i_sound_amb = (task_i_sound_amb >= 20.0F) ? 0.0F : task_i_sound_amb + 1.0F;
 
+            fallingBlockService.updateVisuals();
             updateTrackedImpacts();
             List<Player> toRelease = new ArrayList<>();
 
@@ -543,24 +527,18 @@ public class Manager implements Listener {
                 Location offset = this.playerEntityLocationMap.get(player);
                 Location eye = player.getEyeLocation();
 
-                double radius = (new Location(player.getWorld(), 0, 0, 0)).distance(offset);
+                if (offset == null) {
+                    toRelease.add(player);
+                    return;
+                }
+                double radius = offset.length();
                 sampleHeldMotion(player, radius);
                 double yawRad = Math.toRadians(90.0 + eye.getYaw());
                 double pitchRad = -Math.toRadians(eye.getPitch());
-
                 double ox = radius * Math.cos(yawRad) * Math.cos(pitchRad);
                 double oy = radius * Math.sin(pitchRad);
                 double oz = radius * Math.sin(yawRad) * Math.cos(pitchRad);
-
-                float yaw = (entity instanceof Player p) ? p.getEyeLocation().getYaw() : eye.getYaw();
-                float pitch = (entity instanceof Player p) ? p.getEyeLocation().getPitch() : 0;
-
-                Location targetLoc = new Location(player.getWorld(), eye.getX() + ox, eye.getY() + oy, eye.getZ() + oz, yaw, pitch);
-
-                if (entity instanceof Display && heldBlockGroups.containsKey(player)) {
-                    targetLoc.setYaw(0.0F);
-                    targetLoc.setPitch(0.0F);
-                }
+                Location targetLoc = heldTargetLocation(player, entity, offset);
 
                 targetLoc = findSafeTarget(entity, targetLoc);
                 if (targetLoc == null) return;
@@ -660,6 +638,71 @@ public class Manager implements Listener {
         return null;
     }
 
+    private Location heldTargetLocation(Player player, Entity entity, Location offset) {
+        Location eye = player.getEyeLocation();
+        double radius = offset.length();
+        double yawRad = Math.toRadians(90.0 + eye.getYaw());
+        double pitchRad = -Math.toRadians(eye.getPitch());
+        double x = radius * Math.cos(yawRad) * Math.cos(pitchRad);
+        double y = radius * Math.sin(pitchRad);
+        double z = radius * Math.sin(yawRad) * Math.cos(pitchRad);
+        float yaw = entity instanceof Player targetPlayer ? targetPlayer.getEyeLocation().getYaw() : eye.getYaw();
+        float pitch = entity instanceof Player targetPlayer ? targetPlayer.getEyeLocation().getPitch() : 0.0F;
+        Location target = new Location(player.getWorld(), eye.getX() + x, eye.getY() + y, eye.getZ() + z, yaw, pitch);
+        if (entity instanceof Display && heldBlockGroups.containsKey(player)) {
+            target.setYaw(0.0F);
+            target.setPitch(0.0F);
+        }
+        return target;
+    }
+
+    private void teleportHeldEntityToWorld(Player player, Entity entity, Location target) {
+        HeldBlockGroup blockGroup = heldBlockGroups.get(player);
+        if (entity instanceof Display && blockGroup != null) {
+            float delta = yawDelta(blockGroup.initialPlayerYaw, player.getLocation().getYaw());
+            Vector visualOffset = rotateVectorY(blockGroup.rootVisualOffset, -delta);
+            for (int index = 0; index < blockGroup.displays.size(); index++) {
+                BlockPart part = blockGroup.parts.get(blockGroup.displayParts.get(index));
+                Display display = blockGroup.displays.get(index);
+                BlockData data = Bukkit.createBlockData(part.blockData);
+                applyDisplayTransform(display, part, data, itemDisplayBaseRotation(part, data) - delta);
+                Vector partOffset = rotateVectorY(new Vector(part.x, part.y, part.z), -delta).add(visualOffset);
+                Location displayTarget = target.clone().add(partOffset);
+                displayTarget.setYaw(0.0F);
+                displayTarget.setPitch(0.0F);
+                teleportAsync(display, displayTarget);
+            }
+            return;
+        }
+
+        HeldDisplayCapture displayCapture = heldDisplayCaptures.get(player);
+        if (displayCapture != null) {
+            if (displayCapture.projectile) {
+                Entity source = displayCapture.source;
+                if (source.isValid()) {
+                    source.setVelocity(new Vector());
+                    teleportAsync(source, target);
+                }
+            } else if (displayCapture.display != null && displayCapture.display.isValid()) {
+                teleportAsync(displayCapture.display, target);
+            }
+            return;
+        }
+        teleportAsync(entity, target);
+    }
+
+    private void teleportAsync(Entity entity, Location target) {
+        entity.teleportAsync(target).whenComplete((success, error) -> {
+            if (error != null) {
+                plugin.getLogger().warning("Unable to move held " + entity.getType() + " to "
+                        + target.getWorld().getName() + ": " + error.getMessage());
+            } else if (!Boolean.TRUE.equals(success)) {
+                plugin.getLogger().warning("Teleport of held " + entity.getType() + " to "
+                        + target.getWorld().getName() + " was cancelled");
+            }
+        });
+    }
+
     private boolean canEntityTeleportSafely(Entity entity, Location location) {
         if (entity == null || location == null || entity.getWorld() != location.getWorld()) return false;
 
@@ -704,9 +747,11 @@ public class Manager implements Listener {
         // Обработка прокрутки через край (0 -> 8 или 8 -> 0)
         if (diff > 5) diff = -1; else if (diff < -5) diff = 1;
 
-        event.setCancelled(true);
         Location offset = playerEntityLocationMap.get(player);
-        double dist = new Location(player.getWorld(), 0,0,0).distance(offset);
+        if (offset == null) return;
+        double dist = offset.length();
+        if (dist == 0.0) return;
+        event.setCancelled(true);
         double newDist = Math.max(hold_distance_min, Math.min(hold_distance_max, dist + (diff > 0 ? -1 : 1) * hold_distance_step));
 
         offset.multiply(newDist / dist);
@@ -741,7 +786,7 @@ public class Manager implements Listener {
             RayTraceResult res = player.getWorld().rayTrace(player.getEyeLocation(), player.getEyeLocation().getDirection(), range, FluidCollisionMode.NEVER, true, 0.5, e -> e != player);
             if (res != null) {
                 if (res.getHitEntity() != null) {
-                    Entity hit = res.getHitEntity();
+                    Entity hit = fallingBlockService.resolveVisual(res.getHitEntity());
                     if (isValidTarget(hit)) {
                         grab(player, hit, item);
                         return;
@@ -798,6 +843,7 @@ public class Manager implements Listener {
     }
 
     private boolean isValidTarget(Entity e) {
+        if (e == null) return false;
         if ((e instanceof BlockDisplay || e instanceof ItemDisplay)
                 && e.getPersistentDataContainer().has(keyGG_is_holding, PersistentDataType.BOOLEAN)) return false;
         if (e instanceof Player && !allow_grab_player) return false;
@@ -811,7 +857,6 @@ public class Manager implements Listener {
             return;
         }
         playerLastGrabTime.put(player, now);
-        playerGrabTime.put(player, now);
         HeldBlockGroup carriedBlockGroup = null;
         HeldDisplayCapture displayCapture = null;
         AbstractArrow.PickupStatus arrowPickupStatus = null;
@@ -840,7 +885,7 @@ public class Manager implements Listener {
                     FallingBlockGroup fallingGroup = null;
                     if (groupId != null) {
                         try {
-                            fallingGroup = fallingBlockGroups.get(UUID.fromString(groupId));
+                            fallingGroup = fallingBlockService.group(groupId);
                         } catch (IllegalArgumentException ignored) {
                             plugin.getLogger().warning("Invalid captured block group identifier on " + fallingBlock.getUniqueId());
                         }
@@ -855,6 +900,7 @@ public class Manager implements Listener {
                                 pdc_fb.getOrDefault(keyUseItemDisplay, PersistentDataType.BOOLEAN, false));
                         Display display = spawnBlockDisplay(fallingBlock.getLocation(), part, fallingBlock.getBlockData());
                         setHeldBlockData(display, part);
+                        fallingBlockService.removeVisual(fallingBlock);
                         fallingBlock.remove();
                         entity = display;
                         carriedBlockGroup = new HeldBlockGroup(
@@ -895,8 +941,7 @@ public class Manager implements Listener {
                             displayParts.add(index);
                         }
 
-                        fallingGroup.entities.forEach(Entity::remove);
-                        fallingBlockGroups.remove(UUID.fromString(groupId));
+                        fallingBlockService.removeGroup(groupId, fallingGroup);
                         carriedBlockGroup = new HeldBlockGroup(parts, displays, displayParts,
                                 player.getLocation().getYaw(), bedVisualOffset(parts, bedGroup));
                         entity = displays.getFirst();
@@ -926,6 +971,7 @@ public class Manager implements Listener {
         persistentDataContainer.set(this.keyGG_vy, PersistentDataType.FLOAT, 0.0F);
         persistentDataContainer.set(this.keyGG_vz, PersistentDataType.FLOAT, 0.0F);
         this.playerEntityMap.put(player, entity);
+        playerGrabTime.put(player, now);
         if (displayCapture != null) heldDisplayCaptures.put(player, displayCapture);
         if (entity instanceof AbstractArrow arrow && arrowPickupStatus != null) {
             heldArrowPickupStatuses.put(player, arrowPickupStatus);
@@ -1014,6 +1060,7 @@ public class Manager implements Listener {
                     entity.setPersistent(false);
                     entity.getPersistentDataContainer().set(keyGG_is_holding, PersistentDataType.BOOLEAN, true);
                 });
+                configureDisplayMovement(display, hold_display_interpolation_duration);
             }
             source.setNoPhysics(true);
             source.setGravity(false);
@@ -1055,7 +1102,7 @@ public class Manager implements Listener {
 
         Entity source = capture.source;
         if (source.isValid()) {
-            source.setTicksLived(capture.ticksLived);
+            source.setTicksLived(Math.max(1, capture.ticksLived));
             if (source instanceof Item item) item.setPickupDelay(capture.pickupDelay);
             if (capture.firework != null && capture.firework.isValid()) {
                 capture.firework.setLife(capture.fireworkLife);
@@ -1101,7 +1148,7 @@ public class Manager implements Listener {
             return null;
         }
 
-        source.setTicksLived(capture.ticksLived);
+        source.setTicksLived(Math.max(1, capture.ticksLived));
         source.setGravity(capture.gravity);
         source.setNoPhysics(capture.noPhysics);
         source.setInvisible(capture.invisible);
@@ -1147,6 +1194,7 @@ public class Manager implements Listener {
         boolean splittingChest = anchorData instanceof Chest chest && chest.getType() != Chest.Type.SINGLE;
         Block remainingChest = null;
         Chest remainingChestData = null;
+        String remainingChestInventory = null;
         if (splittingChest) {
             Chest chest = (Chest) anchorData;
             BlockFace offset = chest.getType() == Chest.Type.LEFT
@@ -1160,6 +1208,7 @@ public class Manager implements Listener {
                 remainingChest = other;
                 remainingChestData = (Chest) otherChest.clone();
                 remainingChestData.setType(Chest.Type.SINGLE);
+                remainingChestInventory = blockStateService.serializeInventory(other);
             }
             anchorData = anchorData.clone();
             ((Chest) anchorData).setType(Chest.Type.SINGLE);
@@ -1174,8 +1223,8 @@ public class Manager implements Listener {
             BlockData data = partBlock == block ? anchorData : partBlock.getBlockData();
             BlockState state = partBlock.getState();
             boolean itemDisplay = usesItemDisplay(state, data);
-            String inventoryData = serializeInventory(partBlock);
-            String extraData = state instanceof TileState ? serializeExtraData(state) : null;
+            String inventoryData = blockStateService.serializeInventory(partBlock);
+            String extraData = state instanceof TileState ? blockStateService.serializeExtraData(state) : null;
             parts.add(new BlockPart(
                     partBlock.getX() - block.getX(),
                     partBlock.getY() - block.getY(),
@@ -1202,11 +1251,35 @@ public class Manager implements Listener {
         }
 
         Display rootDisplay = displays.getFirst();
+        List<Block> inventoriesCleared = new ArrayList<>();
+        List<String> savedInventories = new ArrayList<>();
+        boolean inventoriesReady = true;
+        for (int index = 0; index < blocks.size(); index++) {
+            Block partBlock = blocks.get(index);
+            if (!blockStateService.clearInventory(partBlock, parts.get(index).inventoryData)) {
+                inventoriesReady = false;
+                break;
+            }
+            inventoriesCleared.add(partBlock);
+            savedInventories.add(parts.get(index).inventoryData);
+        }
+        if (inventoriesReady && remainingChest != null
+                && !blockStateService.clearInventory(remainingChest, remainingChestInventory)) {
+            inventoriesReady = false;
+        }
+        if (!inventoriesReady) {
+            for (int index = 0; index < inventoriesCleared.size(); index++) {
+                blockStateService.restoreInventoryImmediately(inventoriesCleared.get(index), savedInventories.get(index));
+            }
+            displays.forEach(Entity::remove);
+            return;
+        }
+
         for (Block partBlock : blocks) partBlock.setType(Material.AIR, false);
         for (Block partBlock : blocks) partBlock.setType(Material.AIR, true);
 
         if (remainingChest != null && remainingChestData != null) {
-            normalizeRemainingChest(remainingChest, remainingChestData);
+            normalizeRemainingChest(remainingChest, remainingChestData, remainingChestInventory);
         }
 
         grab(player, rootDisplay, gravityGun);
@@ -1218,8 +1291,8 @@ public class Manager implements Listener {
             displays.forEach(Entity::remove);
             for (int i = 0; i < blocks.size(); i++) {
                 blocks.get(i).setBlockData(Bukkit.createBlockData(parts.get(i).blockData), true);
-                restoreInventory(blocks.get(i), parts.get(i).inventoryData);
-                restoreExtraData(blocks.get(i), parts.get(i).extraData);
+                blockStateService.restoreInventory(blocks.get(i), parts.get(i).inventoryData);
+                blockStateService.restoreExtraData(blocks.get(i), parts.get(i).extraData);
             }
         }
     }
@@ -1233,11 +1306,9 @@ public class Manager implements Listener {
         return new Vector(head.getModX() * half, 0.0, head.getModZ() * half);
     }
 
-    private void normalizeRemainingChest(Block remaining, Chest singleData) {
-        String inventoryData = serializeInventory(remaining);
+    private void normalizeRemainingChest(Block remaining, Chest singleData, String inventoryData) {
         remaining.setBlockData(singleData, false);
-        restoreInventory(remaining, inventoryData);
-        remaining.getState().update(true, false);
+        blockStateService.restoreInventoryImmediately(remaining, inventoryData);
         debug("Split double chest, remaining half normalized at " + remaining.getLocation());
     }
 
@@ -1305,6 +1376,97 @@ public class Manager implements Listener {
         return placed;
     }
 
+    List<Material> placeAllFallingVisualBlocks(Player player) {
+        List<Material> candidates = Arrays.stream(Material.values())
+                .filter(this::isFallingVisualTestCandidate)
+                .toList();
+        Location playerLocation = player.getLocation();
+        Vector forward = playerLocation.getDirection().setY(0);
+        if (forward.lengthSquared() < 1.0E-6) forward = new Vector(0, 0, 1);
+        else forward.normalize();
+        Vector right = new Vector(-forward.getZ(), 0, forward.getX());
+        int width = 5;
+        List<Block> targets = new ArrayList<>();
+
+        for (int index = 0; index < candidates.size(); index++) {
+            int column = index % width;
+            int row = index / width;
+            Vector offset = forward.clone().multiply(4 + row * 4.0)
+                    .add(right.clone().multiply((column - (width - 1) / 2.0) * 4.0));
+            int x = playerLocation.getBlockX() + (int) Math.round(offset.getX());
+            int z = playerLocation.getBlockZ() + (int) Math.round(offset.getZ());
+            targets.add(player.getWorld().getBlockAt(x, playerLocation.getBlockY(), z));
+        }
+
+        int minX = targets.stream().mapToInt(Block::getX).min().orElse(playerLocation.getBlockX()) - 2;
+        int maxX = targets.stream().mapToInt(Block::getX).max().orElse(playerLocation.getBlockX()) + 2;
+        int minZ = targets.stream().mapToInt(Block::getZ).min().orElse(playerLocation.getBlockZ()) - 2;
+        int maxZ = targets.stream().mapToInt(Block::getZ).max().orElse(playerLocation.getBlockZ()) + 2;
+        int floorY = playerLocation.getBlockY() - 1;
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                Block floor = player.getWorld().getBlockAt(x, floorY, z);
+                if (floor.getType().isAir() || floor.isReplaceable()) {
+                    floor.setType(Material.BEDROCK, false);
+                }
+            }
+        }
+
+        List<Material> placed = new ArrayList<>();
+        List<Block> placedBlocks = new ArrayList<>();
+        for (int index = 0; index < candidates.size(); index++) {
+            Material material = candidates.get(index);
+            Block target = targets.get(index);
+            BlockData data = Bukkit.createBlockData(material);
+            Block head = null;
+            BlockData headData = null;
+            Block hangingSignSupport = material.name().endsWith("_HANGING_SIGN")
+                    ? target.getRelative(0, 1, 0) : null;
+            if (data instanceof Bed bed) {
+                bed.setPart(Bed.Part.FOOT);
+                BlockFace facing = BlockFace.NORTH;
+                bed.setFacing(facing);
+                head = target.getRelative(facing);
+                headData = data.clone();
+                ((Bed) headData).setPart(Bed.Part.HEAD);
+                ((Bed) headData).setFacing(facing);
+            }
+            if ((!target.getType().isAir() && !target.isReplaceable())
+                    || (head != null && !head.getType().isAir() && !head.isReplaceable())
+                    || (hangingSignSupport != null && !hangingSignSupport.getType().isAir()
+                    && !hangingSignSupport.isReplaceable())) {
+                continue;
+            }
+            if (hangingSignSupport != null) hangingSignSupport.setType(Material.BEDROCK, false);
+            target.setBlockData(data, false);
+            placedBlocks.add(target);
+            if (head != null) {
+                head.setBlockData(headData, false);
+                placedBlocks.add(head);
+            }
+            placed.add(material);
+        }
+
+        for (Block block : placedBlocks) block.getState().update(true, true);
+        return placed;
+    }
+
+    private boolean isFallingVisualTestCandidate(Material material) {
+        if (!material.isBlock() || !material.isItem() || material.isAir()) return false;
+        String name = material.name();
+        if (name.contains("_WALL_") || name.startsWith("WALL_")) return false;
+        return name.contains("CHEST")
+                || name.endsWith("_BED")
+                || name.endsWith("_SIGN")
+                || name.endsWith("_HANGING_SIGN")
+                || name.endsWith("_BANNER")
+                || name.endsWith("_HEAD")
+                || name.endsWith("_SKULL")
+                || name.endsWith("_SHULKER_BOX")
+                || name.endsWith("_STATUE")
+                || FALLING_VISUAL_TEST_BLOCK_NAMES.contains(name);
+    }
+
     private boolean changesWhenRotated(Material material) {
         BlockData data = Bukkit.createBlockData(material);
         String original = data.getAsString();
@@ -1325,19 +1487,22 @@ public class Manager implements Listener {
             display = blockDisplay;
         }
 
-        display.setInterpolationDelay(0);
-        display.setInterpolationDuration(0);
+        configureDisplayMovement(display, hold_display_interpolation_duration);
         applyDisplayTransform(display, part, data, itemDisplayBaseRotation(part, data));
         setHeldBlockData(display, part);
         return display;
+    }
+
+    private void configureDisplayMovement(Display display, int teleportDuration) {
+        display.setInterpolationDelay(0);
+        display.setInterpolationDuration(0);
+        display.setTeleportDuration(teleportDuration);
     }
 
     private boolean usesItemDisplay(BlockState state, BlockData data) {
         // These blocks either have an empty block model or a block-entity-only
         // renderer, so the item form is the only way to show a complete model.
         // Beds and chests additionally use special item renderers.
-        // Bell is kept on the item form because its block model only contains
-        // the support; the body is rendered by BellRenderer exclusively.
         return data instanceof Bed
                 || state instanceof org.bukkit.block.Chest
                 || state instanceof EnderChest
@@ -1347,8 +1512,7 @@ public class Manager implements Listener {
                 || state instanceof ShulkerBox
                 || state instanceof DecoratedPot
                 || state instanceof Conduit
-                || state instanceof CopperGolemStatue
-                || state instanceof Bell;
+                || state instanceof CopperGolemStatue;
     }
 
     private ItemStack createDisplayItem(BlockPart part, BlockData data) {
@@ -1478,14 +1642,8 @@ public class Manager implements Listener {
         };
     }
 
-    private String serializeInventory(Block block) {
-        BlockState state = block.getState();
-        if (!(state instanceof TileStateInventoryHolder inventoryHolder)) return null;
 
-        YamlConfiguration config = new YamlConfiguration();
-        config.set("inventory", Arrays.asList(inventoryHolder.getSnapshotInventory().getContents()));
-        return config.saveToString();
-    }
+
 
     private ItemStack createDisplayItem(BlockState state) {
         Material material = displayItemMaterial(state.getType());
@@ -1516,265 +1674,9 @@ public class Manager implements Listener {
         return stack;
     }
 
-    private String serializeExtraData(BlockState state) {
-        YamlConfiguration yaml = new YamlConfiguration();
-        try {
-            if (state instanceof Sign sign) {
-                serializeSignSide(yaml, "sign.front", sign.getSide(Side.FRONT));
-                serializeSignSide(yaml, "sign.back", sign.getSide(Side.BACK));
-                yaml.set("sign.waxed", sign.isWaxed());
-                yaml.set("sign.editable", sign.isEditable());
-            }
-            if (state instanceof Banner banner) {
-                yaml.set("banner.patterns", banner.getPatterns().stream()
-                        .map(pattern -> pattern.getColor().name() + ":"
-                                + Registry.BANNER_PATTERN.getKey(pattern.getPattern()))
-                        .toList());
-            }
-            if (state instanceof Skull skull) {
-                PlayerProfile profile = skull.getPlayerProfile();
-                if (profile != null) {
-                    yaml.set("skull.name", profile.getName());
-                    yaml.set("skull.id", profile.getId() != null ? profile.getId().toString() : null);
-                    List<Map<String, Object>> properties = new ArrayList<>();
-                    for (ProfileProperty property : profile.getProperties()) {
-                        Map<String, Object> map = new LinkedHashMap<>();
-                        map.put("name", property.getName());
-                        map.put("value", property.getValue());
-                        if (property.getSignature() != null) map.put("signature", property.getSignature());
-                        properties.add(map);
-                    }
-                    yaml.set("skull.properties", properties);
-                }
-            }
-            if (state instanceof DecoratedPot pot) {
-                yaml.set("pot.sherds", pot.getSherds().entrySet().stream()
-                        .map(entry -> entry.getKey().name() + ":" + entry.getValue().name())
-                        .toList());
-            }
-            if (state instanceof Jukebox jukebox && jukebox.hasRecord()) {
-                yaml.set("jukebox.record", jukebox.getRecord());
-            }
-            if (state instanceof Lectern lectern) {
-                yaml.set("lectern.page", lectern.getPage());
-            }
-            if (state instanceof Campfire campfire) {
-                List<Map<String, Object>> slots = new ArrayList<>();
-                for (int index = 0; index < campfire.getSize(); index++) {
-                    Map<String, Object> slot = new LinkedHashMap<>();
-                    slot.put("item", campfire.getItem(index));
-                    slot.put("cookTime", campfire.getCookTime(index));
-                    slot.put("cookTotal", campfire.getCookTimeTotal(index));
-                    slot.put("disabled", campfire.isCookingDisabled(index));
-                    slots.add(slot);
-                }
-                yaml.set("campfire.slots", slots);
-            }
-            if (state instanceof CreatureSpawner spawner) {
-                if (spawner.getSpawnedType() != null) {
-                    yaml.set("spawner.type", spawner.getSpawnedType().name());
-                }
-                yaml.set("spawner.delay", spawner.getDelay());
-                yaml.set("spawner.minDelay", spawner.getMinSpawnDelay());
-                yaml.set("spawner.maxDelay", spawner.getMaxSpawnDelay());
-                yaml.set("spawner.spawnCount", spawner.getSpawnCount());
-                yaml.set("spawner.maxNearby", spawner.getMaxNearbyEntities());
-                yaml.set("spawner.playerRange", spawner.getRequiredPlayerRange());
-                yaml.set("spawner.spawnRange", spawner.getSpawnRange());
-            }
-            if (state instanceof Beacon beacon) {
-                var primary = beacon.getPrimaryEffect();
-                var secondary = beacon.getSecondaryEffect();
-                if (primary != null) yaml.set("beacon.primary", primary.getType().getKey().toString());
-                if (secondary != null) yaml.set("beacon.secondary", secondary.getType().getKey().toString());
-            }
-            if (state instanceof Nameable nameable && nameable.customName() != null) {
-                yaml.set("customName", GsonComponentSerializer.gson().serialize(nameable.customName()));
-            }
 
-            ItemStack displayItem = createDisplayItem(state);
-            if (displayItem != null) yaml.set("displayItem", displayItem);
-            return yaml.saveToString();
-        } catch (Exception exception) {
-            plugin.getLogger().warning("Unable to capture block entity data for " + state.getType()
-                    + ": " + exception.getMessage());
-            return null;
-        }
-    }
 
-    private void serializeSignSide(YamlConfiguration yaml, String path, SignSide side) {
-        yaml.set(path + ".lines", side.lines().stream()
-                .map(GsonComponentSerializer.gson()::serialize)
-                .toList());
-        yaml.set(path + ".glowing", side.isGlowingText());
-        if (side.getColor() != null) yaml.set(path + ".color", side.getColor().name());
-    }
 
-    private void restoreExtraData(Block block, String extraData) {
-        if (extraData == null) return;
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            try {
-                YamlConfiguration yaml = new YamlConfiguration();
-                yaml.loadFromString(extraData);
-                BlockState state = block.getState();
-                boolean changed = false;
-
-                if (state instanceof Sign sign) {
-                    restoreSignSide(yaml, "sign.front", sign.getSide(Side.FRONT));
-                    restoreSignSide(yaml, "sign.back", sign.getSide(Side.BACK));
-                    if (yaml.contains("sign.waxed")) sign.setWaxed(yaml.getBoolean("sign.waxed"));
-                    if (yaml.contains("sign.editable")) sign.setEditable(yaml.getBoolean("sign.editable"));
-                    changed = true;
-                }
-                if (state instanceof Banner banner) {
-                    List<Pattern> patterns = new ArrayList<>();
-                    for (String entry : yaml.getStringList("banner.patterns")) {
-                        int split = entry.indexOf(':');
-                        if (split <= 0) continue;
-                        try {
-                            DyeColor color = DyeColor.valueOf(entry.substring(0, split));
-                            NamespacedKey key = NamespacedKey.fromString(entry.substring(split + 1));
-                            PatternType type = key == null ? null : Registry.BANNER_PATTERN.get(key);
-                            if (type != null) patterns.add(new Pattern(color, type));
-                        } catch (IllegalArgumentException exception) {
-                            debug("Skipping unknown banner pattern " + entry);
-                        }
-                    }
-                    banner.setPatterns(patterns);
-                    changed = true;
-                }
-                if (state instanceof Skull skull) {
-                    String name = yaml.getString("skull.name");
-                    String id = yaml.getString("skull.id");
-                    UUID uuid = null;
-                    if (id != null) {
-                        try {
-                            uuid = UUID.fromString(id);
-                        } catch (IllegalArgumentException exception) {
-                            debug("Skipping invalid skull profile id " + id);
-                        }
-                    }
-                    if (uuid != null || name != null) {
-                        PlayerProfile profile = uuid != null
-                                ? Bukkit.createProfile(uuid, name)
-                                : Bukkit.createProfile(name);
-                        for (Map<?, ?> map : yaml.getMapList("skull.properties")) {
-                            Object propertyName = map.get("name");
-                            Object value = map.get("value");
-                            Object signature = map.get("signature");
-                            if (propertyName != null && value != null) {
-                                profile.setProperty(new ProfileProperty(propertyName.toString(), value.toString(),
-                                        signature != null ? signature.toString() : null));
-                            }
-                        }
-                        skull.setPlayerProfile(profile);
-                        changed = true;
-                    }
-                }
-                if (state instanceof DecoratedPot pot) {
-                    for (String entry : yaml.getStringList("pot.sherds")) {
-                        int split = entry.indexOf(':');
-                        if (split <= 0) continue;
-                        try {
-                            DecoratedPot.Side side = DecoratedPot.Side.valueOf(entry.substring(0, split));
-                            Material material = Material.matchMaterial(entry.substring(split + 1));
-                            if (material != null) pot.setSherd(side, material);
-                        } catch (IllegalArgumentException exception) {
-                            debug("Skipping unknown pot sherd " + entry);
-                        }
-                    }
-                    changed = true;
-                }
-                if (state instanceof Jukebox jukebox) {
-                    ItemStack record = yaml.getItemStack("jukebox.record");
-                    if (record != null) jukebox.setRecord(record);
-                    changed = true;
-                }
-                if (state instanceof Lectern lectern && yaml.contains("lectern.page")) {
-                    lectern.setPage(yaml.getInt("lectern.page", 0));
-                    changed = true;
-                }
-                if (state instanceof Campfire campfire) {
-                    List<Map<?, ?>> slots = yaml.getMapList("campfire.slots");
-                    for (int index = 0; index < Math.min(slots.size(), campfire.getSize()); index++) {
-                        Map<?, ?> slot = slots.get(index);
-                        Object item = slot.get("item");
-                        if (item instanceof ItemStack stack) campfire.setItem(index, stack);
-                        Object cookTime = slot.get("cookTime");
-                        if (cookTime instanceof Number number) campfire.setCookTime(index, number.intValue());
-                        Object cookTotal = slot.get("cookTotal");
-                        if (cookTotal instanceof Number number) campfire.setCookTimeTotal(index, number.intValue());
-                        Object disabled = slot.get("disabled");
-                        if (Boolean.TRUE.equals(disabled)) campfire.stopCooking(index);
-                        else if (Boolean.FALSE.equals(disabled)) campfire.startCooking(index);
-                    }
-                    changed = true;
-                }
-                if (state instanceof CreatureSpawner spawner) {
-                    String typeName = yaml.getString("spawner.type");
-                    if (typeName != null) {
-                        try {
-                            spawner.setSpawnedType(EntityType.valueOf(typeName));
-                        } catch (IllegalArgumentException exception) {
-                            debug("Skipping unknown spawner type " + typeName);
-                        }
-                    }
-                    spawner.setDelay(yaml.getInt("spawner.delay", spawner.getDelay()));
-                    spawner.setMinSpawnDelay(yaml.getInt("spawner.minDelay", spawner.getMinSpawnDelay()));
-                    spawner.setMaxSpawnDelay(yaml.getInt("spawner.maxDelay", spawner.getMaxSpawnDelay()));
-                    spawner.setSpawnCount(yaml.getInt("spawner.spawnCount", spawner.getSpawnCount()));
-                    spawner.setMaxNearbyEntities(yaml.getInt("spawner.maxNearby", spawner.getMaxNearbyEntities()));
-                    spawner.setRequiredPlayerRange(yaml.getInt("spawner.playerRange", spawner.getRequiredPlayerRange()));
-                    spawner.setSpawnRange(yaml.getInt("spawner.spawnRange", spawner.getSpawnRange()));
-                    changed = true;
-                }
-                if (state instanceof Beacon beacon) {
-                    String primary = yaml.getString("beacon.primary");
-                    String secondary = yaml.getString("beacon.secondary");
-                    if (primary != null) {
-                        NamespacedKey key = NamespacedKey.fromString(primary);
-                        if (key != null) beacon.setPrimaryEffect(Registry.EFFECT.get(key));
-                    }
-                    if (secondary != null) {
-                        NamespacedKey key = NamespacedKey.fromString(secondary);
-                        if (key != null) beacon.setSecondaryEffect(Registry.EFFECT.get(key));
-                    }
-                    changed = true;
-                }
-                if (state instanceof Nameable nameable && yaml.contains("customName")) {
-                    String customName = yaml.getString("customName");
-                    if (customName != null) {
-                        nameable.customName(GsonComponentSerializer.gson().deserialize(customName));
-                        changed = true;
-                    }
-                }
-
-                if (changed) state.update(true, false);
-            } catch (Exception exception) {
-                plugin.getLogger().warning("Unable to restore block entity data for " + block.getType()
-                        + " at " + block.getLocation() + ": " + exception.getMessage());
-            }
-        });
-    }
-
-    private void restoreSignSide(YamlConfiguration yaml, String path, SignSide side) {
-        List<String> lines = yaml.getStringList(path + ".lines");
-        for (int index = 0; index < Math.min(4, lines.size()); index++) {
-            try {
-                side.line(index, GsonComponentSerializer.gson().deserialize(lines.get(index)));
-            } catch (Exception exception) {
-                debug("Skipping invalid sign line at " + path + "." + index);
-            }
-        }
-        if (yaml.contains(path + ".glowing")) side.setGlowingText(yaml.getBoolean(path + ".glowing"));
-        if (yaml.contains(path + ".color")) {
-            try {
-                side.setColor(DyeColor.valueOf(yaml.getString(path + ".color", "BLACK")));
-            } catch (IllegalArgumentException exception) {
-                debug("Skipping invalid sign color at " + path);
-            }
-        }
-    }
 
     private Block findMultiblockPartner(Block block) {
         BlockData data = block.getBlockData();
@@ -1897,8 +1799,8 @@ public class Manager implements Listener {
         if (e != null) {
             Vector velocity = player.getEyeLocation().getDirection().multiply(launch_power).add(e.getVelocity());
             e.setVelocity(velocity);
-            applyFallingGroupVelocity(e, velocity);
-            trackFallingGroupImpacts(e);
+            fallingBlockService.applyGroupVelocity(e, velocity);
+            fallingBlockService.trackGroupImpacts(e);
             player.getWorld().playSound(player.getLocation(), Sound.ENTITY_FIREWORK_ROCKET_BLAST, 1f, 0.5f);
             spawnEntityEffect(e, Particle.CRIT, 16, 0.2, 0.15);
         }
@@ -1906,8 +1808,8 @@ public class Manager implements Listener {
     private void launch(Player player, Entity entity) {
         if (entity != null) {
             entity.setVelocity(player.getEyeLocation().getDirection().multiply(launch_power));
-            applyFallingGroupVelocity(entity, entity.getVelocity());
-            trackFallingGroupImpacts(entity);
+            fallingBlockService.applyGroupVelocity(entity, entity.getVelocity());
+            fallingBlockService.trackGroupImpacts(entity);
             player.getWorld().playSound(player.getLocation(), Sound.ENTITY_FIREWORK_ROCKET_BLAST, 1f, 0.5f);
             spawnEntityEffect(entity, Particle.CRIT, 16, 0.2, 0.15);
         }
@@ -1952,10 +1854,15 @@ public class Manager implements Listener {
         this.playerEntityMap.remove(player);
 
         playerEntityLocationMap.remove(player);
+        playerGrabTime.remove(player);
         if (displayCapture == null) {
             entity.setGravity(originalGravity.getOrDefault(entity.getUniqueId(), true));
         }
-        if (entity instanceof LivingEntity le) le.setCollidable(originalCollectable.getOrDefault(le.getUniqueId(), true));
+        originalGravity.remove(entity.getUniqueId());
+        if (entity instanceof LivingEntity le) {
+            le.setCollidable(originalCollectable.getOrDefault(le.getUniqueId(), true));
+            originalCollectable.remove(le.getUniqueId());
+        }
         invulnerableEntities.remove(entity.getUniqueId()); // Удаляем из списка неуязвимых
 
         if (isGravityGun(item)) {
@@ -1987,8 +1894,11 @@ public class Manager implements Listener {
                     : rotateVectorY(heldBlockGroup.rootVisualOffset,
                     -yawDelta(heldBlockGroup.initialPlayerYaw, player.getLocation().getYaw()));
             Location anchorLocation = entity.getLocation().clone().subtract(releaseOffset);
+            boolean bedGroup = parts.size() == 2
+                    && parts.stream().allMatch(part -> Bukkit.createBlockData(part.blockData) instanceof Bed);
             List<BlockPart> rotatedParts = new ArrayList<>();
             List<FallingBlock> fallingBlocks = new ArrayList<>();
+            List<ItemStack> fallingVisualItems = new ArrayList<>();
             UUID groupId = UUID.randomUUID();
 
             for (BlockPart part : parts) {
@@ -2001,23 +1911,20 @@ public class Manager implements Listener {
                 rotatedParts.add(rotatedPart);
 
                 Location spawnLocation = anchorLocation.clone().add(offset);
-                FallingBlock fallingBlock = spawnFallingBlock(spawnLocation, data);
-                PersistentDataContainer fallingData = fallingBlock.getPersistentDataContainer();
-                fallingData.set(keyIsBlock, PersistentDataType.BOOLEAN, true);
-                fallingData.set(keyBlockType, PersistentDataType.STRING, data.getMaterial().name());
-                fallingData.set(keyBlockData, PersistentDataType.STRING, data.getAsString());
-                fallingData.set(keyUseItemDisplay, PersistentDataType.BOOLEAN, part.itemDisplay);
-                if (parts.size() > 1) {
-                    fallingData.set(keyBlockGroup, PersistentDataType.STRING, groupId.toString());
-                    fallingData.set(keyBlockPart, PersistentDataType.INTEGER, fallingBlocks.size());
-                }
-                if (part.inventoryData != null) {
-                    fallingData.set(keyInventoryData, PersistentDataType.STRING, part.inventoryData);
-                }
-                if (part.extraData != null) {
-                    fallingData.set(keyBlockExtraData, PersistentDataType.STRING, part.extraData);
-                }
+                ItemStack fallingVisualItem = rotatedPart.itemDisplay ? createDisplayItem(rotatedPart, data) : null;
+                boolean hasFallingVisual = fallingVisualItem != null && !fallingVisualItem.getType().isAir();
+                FallingBlock fallingBlock = fallingBlockService.spawn(
+                        spawnLocation, rotatedPart, data, fallingVisualItem,
+                        parts.size() > 1 ? groupId : null, fallingBlocks.size(), bedGroup);
+                fallingVisualItems.add(hasFallingVisual ? fallingVisualItem : null);
                 fallingBlocks.add(fallingBlock);
+            }
+
+            if (bedGroup && fallingVisualItems.stream().allMatch(Objects::nonNull)) {
+                BlockPart bedPart = rotatedParts.getFirst();
+                BlockData bedData = Bukkit.createBlockData(bedPart.blockData);
+                fallingBlockService.spawnGroupVisual(fallingBlocks.getFirst(), bedPart, bedData,
+                        fallingVisualItems.getFirst(), bedVisualOffset(rotatedParts, true));
             }
 
             if (heldBlockGroup != null) {
@@ -2028,7 +1935,7 @@ public class Manager implements Listener {
             entity.remove();
             entity = fallingBlocks.getFirst();
             if (rotatedParts.size() > 1) {
-                fallingBlockGroups.put(groupId, new FallingBlockGroup(rotatedParts, fallingBlocks));
+                fallingBlockService.registerGroup(groupId, rotatedParts, fallingBlocks);
             }
         }
 
@@ -2039,8 +1946,8 @@ public class Manager implements Listener {
         } else {
             entity.setVelocity(inheritedMomentum);
         }
-        applyFallingGroupVelocity(entity, inheritedMomentum);
-        trackFallingGroupImpacts(entity);
+        fallingBlockService.applyGroupVelocity(entity, inheritedMomentum);
+        fallingBlockService.trackGroupImpacts(entity);
 
         player.getWorld().playSound(player.getLocation(), Sound.BLOCK_AMETHYST_CLUSTER_BREAK, 1f, 2f);
         if (showReleaseEffect) {
@@ -2049,56 +1956,26 @@ public class Manager implements Listener {
         return entity;
     }
 
-    private FallingBlockGroup getFallingBlockGroup(Entity entity) {
-        if (!(entity instanceof FallingBlock)) return null;
-        String groupId = entity.getPersistentDataContainer().get(keyBlockGroup, PersistentDataType.STRING);
-        if (groupId == null) return null;
-        try {
-            return fallingBlockGroups.get(UUID.fromString(groupId));
-        } catch (IllegalArgumentException e) {
-            return null;
-        }
-    }
 
-    private void applyFallingGroupVelocity(Entity entity, Vector velocity) {
-        FallingBlockGroup group = getFallingBlockGroup(entity);
-        if (group == null) return;
-        for (FallingBlock part : group.entities) {
-            if (part.isValid()) part.setVelocity(velocity);
-        }
-    }
 
-    private void trackFallingGroupImpacts(Entity entity) {
-        FallingBlockGroup group = getFallingBlockGroup(entity);
-        if (group == null) {
-            trackImpact(entity);
-            return;
-        }
-        for (FallingBlock part : group.entities) trackImpact(part);
-    }
 
-    private FallingBlock spawnFallingBlock(Location location, BlockData data) {
-        FallingBlock fallingBlock = location.getWorld().spawn(location, FallingBlock.class, entity -> {
-            entity.setBlockData(data);
-            entity.setDropItem(true);
+    private ItemDisplay createFallingVisual(FallingBlock fallingBlock, BlockPart part, BlockData data,
+                                            ItemStack displayItem, Vector offset) {
+        ItemDisplay display = fallingBlock.getWorld().spawn(fallingBlock.getLocation().add(offset), ItemDisplay.class, entity -> {
+            entity.setItemStack(displayItem);
+            entity.setItemDisplayTransform(ItemDisplayTransform.NONE);
+            entity.setPersistent(false);
+            entity.getPersistentDataContainer().set(keyGG_is_holding, PersistentDataType.BOOLEAN, true);
         });
-
-        Material material = data.getMaterial();
-        if (dangerousFallingBlock.contains(material)) {
-            fallingBlock.setHurtEntities(true);
-            if (material.name().contains("ANVIL")) {
-                fallingBlock.setDamagePerBlock(2.0f);
-                fallingBlock.setMaxDamage(40);
-            } else if (material == Material.POINTED_DRIPSTONE) {
-                fallingBlock.setDamagePerBlock(3.0f);
-                fallingBlock.setMaxDamage(100);
-            }
-        } else {
-            fallingBlock.setHurtEntities(false);
-        }
-        return fallingBlock;
+        configureDisplayMovement(display, DISPLAY_TELEPORT_DURATION);
+        applyDisplayTransform(display, part, data, itemDisplayBaseRotation(part, data));
+        return display;
     }
-    public void releaseAll() { new HashSet<>(playerEntityMap.keySet()).forEach(this::release); }
+
+    public void releaseAll() {
+        new HashSet<>(playerEntityMap.keySet()).forEach(this::release);
+        fallingBlockService.releaseAll();
+    }
 
     private boolean isAllowEntityType(EntityType type) {
         if (list_entities_mode == ListMode.DISABLED) return true;
@@ -2115,14 +1992,15 @@ public class Manager implements Listener {
     @EventHandler
     public void onEntityDamageByEntity(EntityDamageByEntityEvent e) {
         if (e.getDamager() instanceof Player player) {
+            Entity target = fallingBlockService.resolveVisual(e.getEntity());
             if (isGravityGun(player.getInventory().getItemInMainHand())) {
-                if (isAllowEntityType(e.getEntity().getType()) && (allow_grab_player || !(e.getEntity() instanceof Player))) {
-                    if (this.playerEntityMap.containsKey(player) && e.getEntity().equals(this.playerEntityMap.get(player))) {
+                if (isAllowEntityType(target.getType()) && (allow_grab_player || !(target instanceof Player))) {
+                    if (this.playerEntityMap.containsKey(player) && target.equals(this.playerEntityMap.get(player))) {
                         e.setCancelled(true);
                         launch(player);
-                    } else if (!this.playerEntityMap.containsValue(e.getEntity())) {
+                    } else if (!this.playerEntityMap.containsValue(target)) {
                         e.setCancelled(true);
-                        launch(player, e.getEntity());
+                        launch(player, target);
                     }
                 }
             }
@@ -2154,7 +2032,15 @@ public class Manager implements Listener {
         }
     }
 
-    @EventHandler void onQuit(PlayerQuitEvent e) { release(e.getPlayer()); }
+    @EventHandler
+    void onQuit(PlayerQuitEvent event) {
+        Player player = event.getPlayer();
+        release(player);
+        playerLastGrabTime.remove(player);
+        playerLastMissSound.remove(player);
+        playerGrabTime.remove(player);
+        heldMotionSamples.remove(player);
+    }
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void onPlayerTeleport(PlayerTeleportEvent event) {
         heldMotionSamples.remove(event.getPlayer());
@@ -2162,7 +2048,14 @@ public class Manager implements Listener {
 
     @EventHandler
     public void onPlayerChangedWorld(PlayerChangedWorldEvent event) {
-        heldMotionSamples.remove(event.getPlayer());
+        Player player = event.getPlayer();
+        heldMotionSamples.remove(player);
+        Entity held = playerEntityMap.get(player);
+        Location offset = playerEntityLocationMap.get(player);
+        if (held == null || offset == null || !held.isValid()) return;
+
+        Location target = heldTargetLocation(player, held, offset);
+        teleportHeldEntityToWorld(player, held, target);
     }
 
     @EventHandler public void onDeath(PlayerDeathEvent e) {
@@ -2178,152 +2071,13 @@ public class Manager implements Listener {
         }
     }
 
-    private boolean restoreBlock(FallingBlock fb, Block block) {
-        UUID fallingId = fb.getUniqueId();
-        if (!restoredFallingBlocks.add(fallingId)) return true;
-        boolean success = false;
-        try {
-            success = restoreBlockInternal(fb, block);
-            return success;
-        } finally {
-            if (!success) {
-                restoredFallingBlocks.remove(fallingId);
-            } else {
-                scheduler.runTask(plugin, () -> restoredFallingBlocks.remove(fallingId));
-            }
-        }
-    }
 
-    private boolean restoreBlockInternal(FallingBlock fb, Block block) {
-        PersistentDataContainer pdc = fb.getPersistentDataContainer();
-        String groupId = pdc.get(keyBlockGroup, PersistentDataType.STRING);
-        FallingBlockGroup group = null;
-        if (groupId != null) {
-            try {
-                group = fallingBlockGroups.get(UUID.fromString(groupId));
-            } catch (IllegalArgumentException e) {
-                plugin.getLogger().warning("Invalid captured block group identifier on " + fb.getUniqueId());
-                return false;
-            }
-        }
-        boolean grouped = group != null;
-        if (group == null) {
-            String rawData = pdc.get(keyBlockData, PersistentDataType.STRING);
-            if (rawData == null) return false;
-            group = new FallingBlockGroup(
-                    List.of(new BlockPart(0, 0, 0, rawData,
-                            pdc.get(keyInventoryData, PersistentDataType.STRING),
-                            pdc.get(keyBlockExtraData, PersistentDataType.STRING),
-                            pdc.getOrDefault(keyUseItemDisplay, PersistentDataType.BOOLEAN, false))),
-                    List.of(fb)
-            );
-            groupId = null;
-        }
 
-        int partIndex = grouped ? pdc.getOrDefault(keyBlockPart, PersistentDataType.INTEGER, 0) : 0;
-        if (partIndex < 0 || partIndex >= group.parts.size()) return false;
-        BlockPart hitPart = group.parts.get(partIndex);
-        int baseX = block.getX() - hitPart.x;
-        int baseY = block.getY() - hitPart.y;
-        int baseZ = block.getZ() - hitPart.z;
-        Block landingBlock = findGroupLandingBlock(group, fb, baseX, baseY, baseZ);
-        if (landingBlock == null) return false;
 
-        spawnBlockImpact(fb.getLocation(), block);
-        if (groupId != null) {
-            fallingBlockGroups.remove(UUID.fromString(groupId));
-        }
 
-        for (int index = 0; index < group.entities.size(); index++) {
-            FallingBlock fallingBlock = group.entities.get(index);
-            trackedImpactLocations.remove(fallingBlock.getUniqueId());
-            fallingBlock.remove();
-            BlockPart part = group.parts.get(index);
-            Block target = landingBlock.getRelative(part.x, part.y, part.z);
-            target.setBlockData(Bukkit.createBlockData(part.blockData), false);
-        }
-
-        for (int index = 0; index < group.parts.size(); index++) {
-            BlockPart part = group.parts.get(index);
-            Block target = landingBlock.getRelative(part.x, part.y, part.z);
-            restoreInventory(target, part.inventoryData);
-            restoreExtraData(target, part.extraData);
-        }
-        for (BlockPart part : group.parts) {
-            landingBlock.getRelative(part.x, part.y, part.z).getState().update(true, true);
-        }
-        return true;
-    }
-
-    private Block findGroupLandingBlock(FallingBlockGroup group, FallingBlock entity, int baseX, int baseY, int baseZ) {
-        Block best = null;
-        double bestScore = Double.MAX_VALUE;
-        for (int y = baseY + 2; y >= baseY - 5; y--) {
-            for (int x = baseX - 1; x <= baseX + 1; x++) {
-                for (int z = baseZ - 1; z <= baseZ + 1; z++) {
-                    if (!groupFitsAt(group, entity.getWorld(), x, y, z)) continue;
-
-                    Location candidate = new Location(entity.getWorld(), x + 0.5, y + 0.5, z + 0.5);
-                    double score = candidate.distanceSquared(entity.getLocation());
-                    if (y > baseY) score += 4.0;
-                    if (score < bestScore) {
-                        best = entity.getWorld().getBlockAt(x, y, z);
-                        bestScore = score;
-                    }
-                }
-            }
-        }
-        return best;
-    }
-
-    private boolean groupFitsAt(FallingBlockGroup group, World world, int baseX, int baseY, int baseZ) {
-        for (BlockPart part : group.parts) {
-            int x = baseX + part.x;
-            int y = baseY + part.y;
-            int z = baseZ + part.z;
-            if (!world.isChunkLoaded(x >> 4, z >> 4)) return false;
-
-            Block target = world.getBlockAt(x, y, z);
-            if (!target.getType().isAir() && !target.isReplaceable()) return false;
-
-            BlockData data = Bukkit.createBlockData(part.blockData);
-            if (data instanceof Bisected bisected && bisected.getHalf() == Bisected.Half.TOP) continue;
-            if (!target.getRelative(0, -1, 0).getType().isSolid()) return false;
-        }
-        return true;
-    }
-
-    private void restoreInventory(Block block, String inventoryData) {
-        if (inventoryData == null) return;
-        Bukkit.getScheduler().runTask(plugin, () -> {
-            BlockState state = block.getState();
-            if (!(state instanceof TileStateInventoryHolder inventoryHolder)) return;
-            try {
-                YamlConfiguration config = new YamlConfiguration();
-                config.loadFromString(inventoryData);
-                List<?> contents = config.getList("inventory");
-                if (contents != null) {
-                    inventoryHolder.getSnapshotInventory().setContents(contents.toArray(new ItemStack[0]));
-                    state.update(true, false);
-                }
-            } catch (Exception e) {
-                plugin.getLogger().warning("Unable to restore a captured block inventory: " + e.getMessage());
-            }
-        });
-    }
 
     public boolean onEntityCropOrChangeBlockItem(Entity entity, Block block) {
-        if (entity instanceof FallingBlock fallingBlock) {
-            if (!fallingBlock.getPersistentDataContainer().has(keyIsBlock, PersistentDataType.BOOLEAN)) return false;
-
-            if (ignoreChangeFallingBlock.contains(fallingBlock.getBlockData().getMaterial())) {
-                return false;
-            }
-
-            return restoreBlock(fallingBlock, block);
-        } else {
-            return false;
-        }
+        return fallingBlockService.handleChangeBlock(entity, block);
     }
 
     @EventHandler(priority = EventPriority.LOWEST)

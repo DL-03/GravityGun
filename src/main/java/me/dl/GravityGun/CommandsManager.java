@@ -63,6 +63,23 @@ public class CommandsManager {
                                         .stream().map(Enum::name).toList()));
                             }
                             return placed.size();
+                        }))
+                        .then(Commands.literal("place_all_falling_visual_blocks")
+                        .executes(ctx -> {
+                            CommandSender sender = ctx.getSource().getSender();
+                            if (!(sender instanceof Player player)) {
+                                sender.sendMessage(lang.getMessage(lang.serverLanguage, "message.console-cant-use-command", "[GG] Console can't use this command"));
+                                return 0;
+                            }
+
+                            List<org.bukkit.Material> placed = GravityGun.manager.placeAllFallingVisualBlocks(player);
+                            sender.sendMessage("[GG] Placed " + placed.size()
+                                    + " likely invisible falling-block samples. Occupied positions were skipped.");
+                            for (int start = 0; start < placed.size(); start += 8) {
+                                sender.sendMessage(String.join(", ", placed.subList(start, Math.min(start + 8, placed.size()))
+                                        .stream().map(Enum::name).toList()));
+                            }
+                            return placed.size();
                         })))
 
                         // Config reload
