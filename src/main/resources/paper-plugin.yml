@@ -7,6 +7,30 @@ authors: [DL]
 website: "https://github.com/DL-03/GravityGun"
 api-version: '1.21.11'
 permissions:
+  gravity-gun.reload:
+    description: Allows reloading GravityGun configuration and language resources
+    default: op
+  gravity-gun.give:
+    description: Allows giving players a Gravity Gun
+    default: op
+  gravity-gun.fix:
+    description: Allows restoring gravity and collision for players
+    default: op
+  gravity-gun.edit:
+    description: Allows editing GravityGun settings on an item
+    default: true
+  gravity-gun.edit.limits.entities:
+    description: Allows changing per-item entity limits
+    default: false
+  gravity-gun.edit.limits.blocks:
+    description: Allows changing per-item block limits
+    default: false
+  gravity-gun.config:
+    description: Allows editing global GravityGun configuration
+    default: op
   gravity-gun.debug:
     description: Allows use of GravityGun debug commands
+    default: op
+  gravity-gun.admin:
+    description: Allows receiving update notifications in chat
     default: op

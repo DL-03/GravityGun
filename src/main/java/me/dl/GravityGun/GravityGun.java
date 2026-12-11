@@ -19,6 +19,8 @@ public final class GravityGun extends JavaPlugin {
     public static LanguageManager langManager;
     public static CommandsManager commandsManager;
     public static UpdateChecker updateChecker;
+    public static GravityGunSettings gravityGunSettings;
+    public static GravityGunDialogManager dialogManager;
 
     public static Metrics metrics;
 
@@ -37,12 +39,14 @@ public final class GravityGun extends JavaPlugin {
         updateChecker = new UpdateChecker(this, "DL-03/GravityGun");
         updateChecker.checkForUpdates();
 
+        gravityGunSettings = new GravityGunSettings(this);
+        dialogManager = new GravityGunDialogManager(this, gravityGunSettings);
         commandsManager = new CommandsManager(this);
         manager = new Manager();
 
         reload();
 
-        Bukkit.getConsoleSender().sendMessage(langManager.getMessage(Bukkit.getConsoleSender(), "message.gg.enabled", "[GG] Enabled GravityGun v<version>", Placeholder.parsed("version", getPluginMeta().getVersion())));
+        Bukkit.getConsoleSender().sendMessage(langManager.getMessage(Bukkit.getConsoleSender(), "message.gg.enabled", "[GG] Enabled GravityGun v<version>", Placeholder.parsed("version", getDescription().getVersion())));
     }
 
     @Override
@@ -52,7 +56,7 @@ public final class GravityGun extends JavaPlugin {
         if (manager != null) {
             manager.releaseAll();
         }
-        Bukkit.getConsoleSender().sendMessage(langManager.getMessage(Bukkit.getConsoleSender(), "message.gg.disabled", "[GG] Disabled GravityGun v<version>", Placeholder.parsed("version", getPluginMeta().getVersion())));
+        Bukkit.getConsoleSender().sendMessage(langManager.getMessage(Bukkit.getConsoleSender(), "message.gg.disabled", "[GG] Disabled GravityGun v<version>", Placeholder.parsed("version", getDescription().getVersion())));
     }
 
     public void reload() {
@@ -72,12 +76,24 @@ public final class GravityGun extends JavaPlugin {
         if (defaultsStream == null) return;
         YamlConfiguration defaults = YamlConfiguration.loadConfiguration(new InputStreamReader(defaultsStream, StandardCharsets.UTF_8));
         YamlConfiguration config = YamlConfiguration.loadConfiguration(new File(getDataFolder(), "config.yml"));
-        if (mergeMissingDefaults(defaults, config, "")) {
+        boolean changed = false;
+        if (config.getString("mechanics.hold.rotation.mode") == null
+                && (config.contains("mechanics.hold.rotation.enabled")
+                || config.contains("mechanics.hold.rotation.camera-lock"))) {
+            boolean enabled = config.getBoolean("mechanics.hold.rotation.enabled", true);
+            boolean cameraLock = config.getBoolean("mechanics.hold.rotation.camera-lock", false);
+            config.set("mechanics.hold.rotation.mode", !enabled ? "DISABLED"
+                    : cameraLock ? "LOCKED" : "FREE_LOOK");
+            changed = true;
+        }
+        changed |= mergeMissingDefaults(defaults, config, "");
+        if (changed) {
             try {
                 ((YamlConfiguration) config).save(new File(getDataFolder(), "config.yml"));
             } catch (java.io.IOException exception) {
-                // Ignored: the in-memory copy is already updated for the current session.
+                getLogger().warning("Could not save config.yml defaults: " + exception.getMessage());
             }
+            reloadConfig();
             Bukkit.getConsoleSender().sendMessage(org.bukkit.ChatColor.GOLD
                     + "[GG] Added missing default configuration options to config.yml");
         }
@@ -103,4 +119,5 @@ public final class GravityGun extends JavaPlugin {
     }
 
     public static GravityGun getInstance() { return instance; }
+
 }

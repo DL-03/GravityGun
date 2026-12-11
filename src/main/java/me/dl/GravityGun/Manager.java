@@ -5,10 +5,11 @@ import com.destroystokyo.paper.profile.ProfileProperty;
 import io.papermc.paper.entity.TeleportFlag;
 import io.papermc.paper.event.player.PlayerArmSwingEvent;
 import io.papermc.paper.event.player.PlayerInventorySlotChangeEvent;
-import io.papermc.paper.block.TileStateInventoryHolder;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
+import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.serializer.gson.GsonComponentSerializer;
+import net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer;
 import org.joml.Quaternionf;
 import org.joml.Vector3f;
 import org.bukkit.*;
@@ -74,6 +75,21 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class Manager implements Listener {
     private static final int DISPLAY_TELEPORT_DURATION = 2;
+    private static final Material[] ROTATION_GIZMO_BLOCKS = {
+            Material.RED_CONCRETE,
+            Material.LIME_CONCRETE,
+            Material.BLUE_CONCRETE
+    };
+    private static final int ROTATION_GIZMO_SEGMENTS = 16;
+    private static final double ATTACHMENT_SEARCH_RADIUS = 2.0;
+    private static final double ATTACHMENT_ALIGNMENT_THRESHOLD = 0.25;
+    private static final double ATTACHMENT_FACE_CENTER_TOLERANCE = 0.25;
+    private static final double ATTACHMENT_OUTLINE_OVERHANG = 0.03;
+    private static final int ATTACHMENT_MAX_PREVIEWS = 8;
+    private static final BlockFace[] ATTACHMENT_FACES = {
+            BlockFace.DOWN, BlockFace.UP, BlockFace.NORTH,
+            BlockFace.SOUTH, BlockFace.WEST, BlockFace.EAST
+    };
     private static final Set<String> FALLING_VISUAL_TEST_BLOCK_NAMES = Set.of(
             "BELL", "BEACON", "BEEHIVE", "BEE_NEST", "CAMPFIRE",
             "CHISELED_BOOKSHELF", "CONDUIT", "CRAFTER", "DECORATED_POT",
@@ -93,11 +109,12 @@ public class Manager implements Listener {
     private int hold_display_interpolation_duration;
     private double momentum_multiplier, momentum_max_speed;
     private boolean momentum_enabled, effects_enabled, display_items_enabled;
+    private boolean block_attachment_enabled, chest_attachment_enabled;
     private boolean debug_enabled;
 
     public enum ListMode { BLACKLIST, WHITELIST, DISABLED;
         public static ListMode safeValueOf(String name) {
-            try { return valueOf(name.toUpperCase()); } catch (Exception e) { return DISABLED; }
+            try { return valueOf(name == null ? "" : name.toUpperCase(java.util.Locale.ROOT)); } catch (Exception e) { return DISABLED; }
         }
     }
 
@@ -108,6 +125,7 @@ public class Manager implements Listener {
 
     // Ключи данных
     private final NamespacedKey keyGravityGun = new NamespacedKey(GravityGun.getInstance(), "GravityGun");
+    private final NamespacedKey keyGravityGunLore = new NamespacedKey(GravityGun.getInstance(), "gravity_gun_lore");
     private final NamespacedKey keyGG_is_holding = new NamespacedKey(GravityGun.getInstance(), "GG_is_holding");
     private final NamespacedKey keyGG_vx = new NamespacedKey(GravityGun.getInstance(), "GG_vx");
     private final NamespacedKey keyGG_vy = new NamespacedKey(GravityGun.getInstance(), "GG_vy");
@@ -134,6 +152,7 @@ public class Manager implements Listener {
     private final Map<Player, Long> playerLastGrabTime = new HashMap<>();
     private final Map<Player, Long> playerLastMissSound = new HashMap<>();
     private final Map<Player, Long> playerGrabTime = new HashMap<>();
+    private final Set<Player> actionBarPlayers = new HashSet<>();
     private final Map<UUID, Long> invulnerableEntities = new HashMap<>();
     private final FallingBlockService fallingBlockService;
 
@@ -146,6 +165,7 @@ public class Manager implements Listener {
 
     private float task_i = 0.0F;
     private float task_i_sound_amb = 0.0F;
+    private long currentTick;
 
     private static final class HeldMotionSample {
         private final World world;
@@ -174,12 +194,28 @@ public class Manager implements Listener {
         }
     }
 
+    private record ChestMergeCandidate(Block chestBlock, Block targetBlock, BlockFace side,
+                                       double distanceSquared) {}
+    private record BlockAttachmentCandidate(Block targetBlock, BlockFace face, Block anchorBlock,
+                                            BlockPart contactPart, double distanceSquared) {}
+
     private static final class HeldBlockGroup {
         private final List<BlockPart> parts;
         private final List<Display> displays;
         private final List<Integer> displayParts;
+        private final List<BlockDisplay> rotationGizmoDisplays = new ArrayList<>();
         private final float initialPlayerYaw;
         private final Vector rootVisualOffset;
+        private final Quaternionf gestureRotation = new Quaternionf();
+        private boolean gestureRotationUsed;
+        private boolean sneakRotationActive;
+        private GravityGunSettings.RotationMode rotationModeGesture = GravityGunSettings.RotationMode.DISABLED;
+        private double rotationSensitivityGesture = 1.0;
+        private int cameraLockIntervalGesture = 1;
+        private boolean rotationGizmoGesture;
+        private float normalYawAnchor;
+        private float cameraBaselineYaw;
+        private float cameraBaselinePitch;
 
         private HeldBlockGroup(List<BlockPart> parts, List<Display> displays,
                                List<Integer> displayParts, float initialPlayerYaw,
@@ -189,6 +225,7 @@ public class Manager implements Listener {
             this.displayParts = displayParts;
             this.initialPlayerYaw = initialPlayerYaw;
             this.rootVisualOffset = rootVisualOffset == null ? new Vector() : rootVisualOffset.clone();
+            this.normalYawAnchor = initialPlayerYaw;
         }
     }
 
@@ -273,8 +310,11 @@ public class Manager implements Listener {
     public void reload() {
         var config = GravityGun.getInstance().getConfig();
 
-        if (config.getString("item.name", "Gravity Gun") != "") {
-            config.set("item.gravity-gun.name", config.getString("item.name", "").replace("Gravity Gun", ""));
+        if (config.contains("item.name")) {
+            String legacyName = config.getString("item.name", "");
+            if (!config.contains("item.gravity-gun.name")) {
+                config.set("item.gravity-gun.name", legacyName.replace("Gravity Gun", "").trim());
+            }
             config.set("item.name", null);
             config.setComments("item.gravity-gun.name", Collections.singletonList("If empty, it will use the default name from the language file"));
             plugin.saveConfig();
@@ -282,21 +322,24 @@ public class Manager implements Listener {
 
         this.configName = config.getString("item.gravity-gun.name", "");
 
-        this.range = config.getDouble("mechanics.grab.range", 8.0);
-        this.grab_cooldown = config.getDouble("mechanics.grab.cooldown", 0.3);
-        this.pull_range = config.getDouble("mechanics.pull.range", 25.0);
-        this.pull_force = config.getDouble("mechanics.pull.force", 0.6);
-        this.launch_power = config.getDouble("mechanics.launch.power", 2.0);
-        this.hold_distance_min = config.getDouble("mechanics.hold.distance.min", 1.0);
-        this.hold_distance_max = config.getDouble("mechanics.hold.distance.max", 8.0);
-        this.hold_distance_step = config.getDouble("mechanics.hold.distance.step", 1.0);
-        this.hold_max_time = config.getDouble("mechanics.hold.max-time", 0.0);
+        this.range = clamp(config.getDouble("mechanics.grab.range", 8.0), 1.0, 64.0);
+        this.grab_cooldown = clamp(config.getDouble("mechanics.grab.cooldown", 0.3), 0.0, 10.0);
+        this.pull_range = clamp(config.getDouble("mechanics.pull.range", 25.0), 1.0, 64.0);
+        this.pull_force = clamp(config.getDouble("mechanics.pull.force", 0.6), 0.0, 5.0);
+        this.launch_power = clamp(config.getDouble("mechanics.launch.power", 2.0), 0.0, 10.0);
+        this.hold_distance_min = clamp(config.getDouble("mechanics.hold.distance.min", 1.0), 0.5, 32.0);
+        this.hold_distance_max = clamp(config.getDouble("mechanics.hold.distance.max", 8.0),
+                this.hold_distance_min, 32.0);
+        this.hold_distance_step = clamp(config.getDouble("mechanics.hold.distance.step", 1.0), 0.1, 5.0);
+        this.hold_max_time = clamp(config.getDouble("mechanics.hold.max-time", 0.0), 0.0, 3600.0);
         this.hold_display_interpolation_duration = Math.max(0,
                 Math.min(59, config.getInt("mechanics.hold.display-interpolation-duration", DISPLAY_TELEPORT_DURATION)));
         this.momentum_enabled = config.getBoolean("mechanics.release.momentum.enabled", true);
         this.momentum_multiplier = clamp(config.getDouble("mechanics.release.momentum.multiplier", 1.0), 0.0, 3.0);
         this.momentum_max_speed = clamp(config.getDouble("mechanics.release.momentum.max-speed", 1.5), 0.0, 4.0);
         this.display_items_enabled = config.getBoolean("mechanics.hold.display-items.enabled", true);
+        this.block_attachment_enabled = config.getBoolean("mechanics.attachments.blocks.enabled", true);
+        this.chest_attachment_enabled = config.getBoolean("mechanics.attachments.chests.enabled", true);
         this.effects_enabled = config.getBoolean("effects.enabled", true);
         this.debug_enabled = config.getBoolean("debug", false);
 
@@ -313,12 +356,23 @@ public class Manager implements Listener {
             try { return Material.valueOf(s); } catch (Exception e) { return null; }
         }).filter(Objects::nonNull).toList();
 
+        for (Map.Entry<Player, HeldBlockGroup> entry : heldBlockGroups.entrySet()) {
+            HeldBlockGroup group = entry.getValue();
+            if (group.sneakRotationActive) {
+                endSneakRotation(entry.getKey(), group, entry.getKey().getLocation().getYaw());
+            }
+        }
         updateHotbarItems();
     }
 
     private static double clamp(double value, double min, double max) {
         if (!Double.isFinite(value)) return min;
         return Math.max(min, Math.min(max, value));
+    }
+
+    private GravityGunSettings.Values gunValues(Player player) {
+        if (player == null) return GravityGun.gravityGunSettings.read(null);
+        return GravityGun.gravityGunSettings.read(player.getInventory().getItemInMainHand());
     }
 
     private void debug(String message) {
@@ -354,7 +408,15 @@ public class Manager implements Listener {
     }
 
     private void spawnEntityEffect(Entity entity, Particle particle, int count, double spread, double extra) {
-        if (!effects_enabled || entity == null || !entity.isValid()) return;
+        if (entity == null || !entity.isValid()) return;
+        boolean enabled = effects_enabled;
+        for (Map.Entry<Player, Entity> held : playerEntityMap.entrySet()) {
+            if (held.getValue() != null && held.getValue().equals(entity)) {
+                enabled = gunValues(held.getKey()).effects();
+                break;
+            }
+        }
+        if (!enabled) return;
         Location location = entity.getLocation().add(0, entity.getHeight() / 2.0, 0);
         location.getWorld().spawnParticle(particle, location, count, spread, spread, spread, extra);
     }
@@ -424,7 +486,8 @@ public class Manager implements Listener {
     }
 
     private Vector sampleHeldMotion(Player player, double distance) {
-        if (!momentum_enabled) return new Vector();
+        GravityGunSettings.Values gun = gunValues(player);
+        if (!gun.momentumEnabled()) return new Vector();
 
         Vector position = player.getLocation().toVector();
         Vector direction = player.getEyeLocation().getDirection().normalize();
@@ -445,14 +508,14 @@ public class Manager implements Listener {
             movement = playerDelta;
         }
         Vector cameraMovement = direction.clone().subtract(previous.lookDirection).multiply(previous.holdDistance);
-        Vector currentMomentum = clampVector(movement.add(cameraMovement), momentum_max_speed);
+        Vector currentMomentum = clampVector(movement.add(cameraMovement), gun.momentumMaxSpeed());
         Vector smoothedMomentum = clampVector(previous.momentum.clone().multiply(0.35)
-                .add(currentMomentum.multiply(0.65)), momentum_max_speed);
+                .add(currentMomentum.multiply(0.65)), gun.momentumMaxSpeed());
 
         heldMotionSamples.put(player, new HeldMotionSample(
                 player.getWorld(), position, direction, distance, smoothedMomentum.clone()
         ));
-        return clampVector(smoothedMomentum.multiply(momentum_multiplier), momentum_max_speed);
+        return clampVector(smoothedMomentum.multiply(gun.momentumMultiplier()), gun.momentumMaxSpeed());
     }
 
     /**
@@ -470,8 +533,12 @@ public class Manager implements Listener {
         }
     }
 
-    private void updateGravityGun(ItemStack item, Player player) {
+    public void updateGravityGun(ItemStack item, Player player) {
         if (isGravityGun(item)) {
+            List<Component> managedLore = createGravityGunLore(item, player);
+            String managedLoreText = String.join("\n", managedLore.stream()
+                    .map(PlainTextComponentSerializer.plainText()::serialize)
+                    .toList());
             item.editMeta(meta -> {
                 if (configName != "") {
                     meta.displayName(mm.deserialize(configName));
@@ -479,8 +546,114 @@ public class Manager implements Listener {
                     // Если в конфиге пусто, берем из локализации игрока
                     meta.displayName(lang.getMessage(player, "item.gravity-gun.name", "<gold>Gravity Gun"));
                 }
+
+                var pdc = meta.getPersistentDataContainer();
+                List<Component> lore = new ArrayList<>(meta.lore() == null ? List.of() : meta.lore());
+                String previousManagedLore = pdc.get(keyGravityGunLore, PersistentDataType.STRING);
+                if (previousManagedLore != null) {
+                    List<String> previousLines = List.of(previousManagedLore.split("\n", -1));
+                    lore.removeIf(line -> previousLines.contains(
+                            PlainTextComponentSerializer.plainText().serialize(line)));
+                }
+                lore.addAll(managedLore);
+                meta.lore(lore);
+                pdc.set(keyGravityGunLore, PersistentDataType.STRING, managedLoreText);
             });
         }
+    }
+
+    private List<Component> createGravityGunLore(ItemStack item, Player player) {
+        GravityGunSettings.Values values = GravityGun.gravityGunSettings.read(item);
+        List<Component> lore = new ArrayList<>();
+        lore.add(lang.getMessage(player, "lore.header", "<gold>This gun's settings <dark_gray>(/gg edit)</dark_gray>"));
+        lore.add(lang.getMessage(player, "lore.grab", "<gray>Grab: <white><range> blocks <gray>| cooldown <white><cooldown>s",
+                Placeholder.unparsed("range", formatSetting(values.grabRange())),
+                Placeholder.unparsed("cooldown", formatSetting(values.grabCooldown()))));
+        lore.add(lang.getMessage(player, "lore.pull", "<gray>Pull: <white><range> blocks <gray>| force <white><force>",
+                Placeholder.unparsed("range", formatSetting(values.pullRange())),
+                Placeholder.unparsed("force", formatSetting(values.pullForce()))));
+        lore.add(lang.getMessage(player, "lore.hold-distance", "<gray>Hold distance: <white><min>–<max> blocks <gray>| step <white><step>",
+                Placeholder.unparsed("min", formatSetting(values.holdMin())),
+                Placeholder.unparsed("max", formatSetting(values.holdMax())),
+                Placeholder.unparsed("step", formatSetting(values.holdStep()))));
+        String holdTime = values.holdMaxTime() == 0
+                ? PlainTextComponentSerializer.plainText().serialize(lang.getMessage(player, "lore.unlimited", "unlimited"))
+                : formatSetting(values.holdMaxTime()) + "s";
+        lore.add(lang.getMessage(player, "lore.hold-time", "<gray>Max hold time: <white><time>",
+                Placeholder.unparsed("time", holdTime)));
+        String rotationMode = switch (values.rotationMode()) {
+            case LOCKED -> PlainTextComponentSerializer.plainText().serialize(
+                    lang.getMessage(player, "dialog.rotation.mode.locked", "Camera Lock"));
+            case FREE_LOOK -> PlainTextComponentSerializer.plainText().serialize(
+                    lang.getMessage(player, "dialog.rotation.mode.free-look", "Free Look"));
+            case DISABLED -> PlainTextComponentSerializer.plainText().serialize(
+                    lang.getMessage(player, "dialog.rotation.mode.disabled", "Disabled"));
+        };
+        lore.add(lang.getMessage(player, "lore.rotation", "<gray>Block rotation (Shift): <white><mode>",
+                Placeholder.unparsed("mode", rotationMode)));
+        lore.add(lang.getMessage(player, "lore.rotation-sensitivity",
+                "<gray>Rotation sensitivity: <white><sensitivity>×",
+                Placeholder.unparsed("sensitivity", formatSetting(values.rotationSensitivity()))));
+        lore.add(lang.getMessage(player, "lore.rotation-gizmo", "<gray>Axis rings: <white><enabled>",
+                Placeholder.unparsed("enabled", settingEnabled(player, values.rotationGizmoEnabled()))));
+        if (values.rotationMode() == GravityGunSettings.RotationMode.LOCKED) {
+            lore.add(lang.getMessage(player, "lore.rotation-lock-interval",
+                    "<gray>Camera correction interval: <white><ticks> ticks",
+                    Placeholder.unparsed("ticks", Integer.toString(values.rotationLockInterval()))));
+        }
+        lore.add(lang.getMessage(player, "lore.launch-momentum",
+                "<gray>Launch: <white><power> <gray>| momentum <white><enabled> <gray>(×<multiplier>, max <speed>)",
+                Placeholder.unparsed("power", formatSetting(values.launchPower())),
+                Placeholder.unparsed("enabled", settingEnabled(player, values.momentumEnabled())),
+                Placeholder.unparsed("multiplier", formatSetting(values.momentumMultiplier())),
+                Placeholder.unparsed("speed", formatSetting(values.momentumMaxSpeed()))));
+        lore.add(lang.getMessage(player, "lore.visual-effects",
+                "<gray>Effects: <white><effects> <gray>| item displays: <white><items>",
+                Placeholder.unparsed("effects", settingEnabled(player, values.effects())),
+                Placeholder.unparsed("items", settingEnabled(player, values.displayItems()))));
+        lore.add(lang.getMessage(player, "lore.entity-limits",
+                "<gray>Entities: <white><entities> <gray>| players: <white><players> <gray>| <list>",
+                Placeholder.unparsed("entities", settingEnabled(player, values.allowEntities())),
+                Placeholder.unparsed("players", settingEnabled(player, values.allowPlayers())),
+                Placeholder.unparsed("list", listSummary(player, values.entityListMode(),
+                        values.entityTypes().stream().map(Enum::name).toList()))));
+        lore.add(lang.getMessage(player, "lore.block-limits",
+                "<gray>Blocks: <white><blocks> <gray>| <list>",
+                Placeholder.unparsed("blocks", settingEnabled(player, values.allowBlocks())),
+                Placeholder.unparsed("list", listSummary(player, values.blockListMode(),
+                        values.blockTypes().stream().map(Enum::name).toList()))));
+        return lore;
+    }
+
+    private String settingEnabled(Player player, boolean value) {
+        return PlainTextComponentSerializer.plainText().serialize(lang.getMessage(player,
+                value ? "lore.enabled" : "lore.disabled", value ? "on" : "off"));
+    }
+
+    private static String formatSetting(double value) {
+        return String.format(Locale.ROOT, "%.2f", value).replaceAll("\\.?0+$", "");
+    }
+
+    private String listSummary(Player player, ListMode mode, List<String> values) {
+        String key = switch (mode) {
+            case DISABLED -> "lore.list.disabled";
+            case BLACKLIST -> "lore.list.blacklist";
+            case WHITELIST -> "lore.list.whitelist";
+        };
+        String label = PlainTextComponentSerializer.plainText().serialize(lang.getMessage(player, key,
+                switch (mode) {
+                    case DISABLED -> "list off";
+                    case BLACKLIST -> "blacklist";
+                    case WHITELIST -> "whitelist";
+                }));
+        if (mode == ListMode.DISABLED || values.isEmpty()) return label;
+        String joined = String.join(", ", values);
+        if (joined.length() > 90) joined = joined.substring(0, 87) + "...";
+        return label + ": " + joined;
+    }
+
+    public void refreshGravityGun(ItemStack item, Player player) {
+        updateGravityGun(item, player);
     }
 
     /**
@@ -504,13 +677,14 @@ public class Manager implements Listener {
         player.getInventory().addItem(makeGravityGun(player));
     }
 
-    private boolean isGravityGun(ItemStack item) {
+    public boolean isGravityGun(ItemStack item) {
         if (item == null || !item.hasItemMeta()) return false;
         return item.getItemMeta().getPersistentDataContainer().has(keyGravityGun, PersistentDataType.BOOLEAN);
     }
 
     private void startTickTask() {
         taskId = scheduler.runTaskTimer(GravityGun.getInstance(), () -> {
+            currentTick++;
             task_i = (task_i >= 5.0F) ? 0.0F : task_i + 1.0F;
             task_i_sound_amb = (task_i_sound_amb >= 20.0F) ? 0.0F : task_i_sound_amb + 1.0F;
 
@@ -523,6 +697,7 @@ public class Manager implements Listener {
                     toRelease.add(player);
                     return;
                 }
+                GravityGunSettings.Values gun = gunValues(player);
 
                 Location offset = this.playerEntityLocationMap.get(player);
                 Location eye = player.getEyeLocation();
@@ -553,7 +728,7 @@ public class Manager implements Listener {
                 if (entity instanceof Player targetPlayer) {
                     // 1. Увеличиваем буфер дистанции для игроков (например, до +12 блоков),
                     // так как они движутся по инерции и могут слегка отставать от луча пушки
-                    if (currentDist > hold_distance_max * 2) {
+                    if (currentDist > gun.holdMax() * 2) {
                         release(player);
                         return; // Выходим из итерации, так как игрока отпустило
                     }
@@ -567,7 +742,7 @@ public class Manager implements Listener {
                         // Принудительно притягиваем телепортом, чтобы не потерять
                         targetPlayer.teleportAsync(targetLoc,
                                 org.bukkit.event.player.PlayerTeleportEvent.TeleportCause.PLUGIN,
-                                io.papermc.paper.entity.TeleportFlag.Relative.VELOCITY_ROTATION
+                                TeleportFlag.Relative.VELOCITY_ROTATION
                         );
                     } else {
                         // Ограничиваем максимальную силу рывка, чтобы игрока не уносило "в космос"
@@ -581,7 +756,7 @@ public class Manager implements Listener {
                     }
                 } else {
                     // Логика для обычных мобов/блоков (остается без изменений)
-                    if (currentDist > hold_distance_max + 5.0) {
+                    if (currentDist > gun.holdMax() + 5.0) {
                         toRelease.add(player);
                         return;
                     }
@@ -606,7 +781,7 @@ public class Manager implements Listener {
                     spawnEntityEffect(entity, Particle.END_ROD, 2, 0.08, 0.0);
                 }
 
-                if (hold_max_time > 0 && (System.currentTimeMillis() - playerGrabTime.get(player)) > hold_max_time * 1000) {
+                if (gun.holdMaxTime() > 0 && (System.currentTimeMillis() - playerGrabTime.get(player)) > gun.holdMaxTime() * 1000) {
                     toRelease.add(player);
                 }
 
@@ -617,7 +792,46 @@ public class Manager implements Listener {
             for (Player p : toRelease) {
                 release(p);
             }
+            updateActionBars();
         }, 1L, 1L).getTaskId();
+    }
+
+    private void updateActionBars() {
+        long now = System.currentTimeMillis();
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            Component status = getActionBarStatus(player, now);
+            if (status == null) {
+                if (actionBarPlayers.remove(player)) player.sendActionBar(Component.empty());
+                continue;
+            }
+            player.sendActionBar(status);
+            actionBarPlayers.add(player);
+        }
+    }
+
+    private Component getActionBarStatus(Player player, long now) {
+        if (!isGravityGun(player.getInventory().getItemInMainHand())) return null;
+
+        GravityGunSettings.Values gun = gunValues(player);
+        Long grabbedAt = playerGrabTime.get(player);
+        if (gun.holdMaxTime() > 0 && playerEntityMap.containsKey(player) && grabbedAt != null) {
+            double remaining = gun.holdMaxTime() - (now - grabbedAt) / 1000.0;
+            if (remaining > 0) {
+                return GravityGun.langManager.getMessage(player, "message.actionbar.hold-time",
+                        "<gold>Object release in: <white><time>s",
+                        Placeholder.unparsed("time", String.format(Locale.ROOT, "%.1f", remaining)));
+            }
+        }
+        if (playerEntityMap.containsKey(player)) return null;
+
+        long cooldownMillis = Math.round(gun.grabCooldown() * 1000);
+        long lastGrab = playerLastGrabTime.getOrDefault(player, 0L);
+        long remainingMillis = cooldownMillis - (now - lastGrab);
+        if (remainingMillis <= 0) return null;
+
+        return GravityGun.langManager.getMessage(player, "message.actionbar.cooldown",
+                "<gold>Gravity Gun cooldown: <white><time>s",
+                Placeholder.unparsed("time", String.format(Locale.ROOT, "%.1f", remainingMillis / 1000.0)));
     }
 
     private Location findSafeTarget(Entity entity, Location target) {
@@ -659,14 +873,14 @@ public class Manager implements Listener {
     private void teleportHeldEntityToWorld(Player player, Entity entity, Location target) {
         HeldBlockGroup blockGroup = heldBlockGroups.get(player);
         if (entity instanceof Display && blockGroup != null) {
-            float delta = yawDelta(blockGroup.initialPlayerYaw, player.getLocation().getYaw());
-            Vector visualOffset = rotateVectorY(blockGroup.rootVisualOffset, -delta);
+            Quaternionf rotation = heldBlockRotation(blockGroup, player);
+            Vector visualOffset = transformVector(rotation, blockGroup.rootVisualOffset);
             for (int index = 0; index < blockGroup.displays.size(); index++) {
                 BlockPart part = blockGroup.parts.get(blockGroup.displayParts.get(index));
                 Display display = blockGroup.displays.get(index);
                 BlockData data = Bukkit.createBlockData(part.blockData);
-                applyDisplayTransform(display, part, data, itemDisplayBaseRotation(part, data) - delta);
-                Vector partOffset = rotateVectorY(new Vector(part.x, part.y, part.z), -delta).add(visualOffset);
+                applyDisplayTransform(display, part, data, rotation, itemDisplayBaseRotation(part, data));
+                Vector partOffset = transformVector(rotation, new Vector(part.x, part.y, part.z)).add(visualOffset);
                 Location displayTarget = target.clone().add(partOffset);
                 displayTarget.setYaw(0.0F);
                 displayTarget.setPitch(0.0F);
@@ -752,9 +966,102 @@ public class Manager implements Listener {
         double dist = offset.length();
         if (dist == 0.0) return;
         event.setCancelled(true);
-        double newDist = Math.max(hold_distance_min, Math.min(hold_distance_max, dist + (diff > 0 ? -1 : 1) * hold_distance_step));
+        GravityGunSettings.Values gun = gunValues(player);
+        double newDist = Math.max(gun.holdMin(), Math.min(gun.holdMax(), dist + (diff > 0 ? -1 : 1) * gun.holdStep()));
 
         offset.multiply(newDist / dist);
+    }
+
+    @EventHandler(ignoreCancelled = true)
+    public void onSneakToggle(PlayerToggleSneakEvent event) {
+        Player player = event.getPlayer();
+        HeldBlockGroup group = heldBlockGroups.get(player);
+        if (group == null) return;
+
+        if (event.isSneaking()) {
+            if (isGravityGun(player.getInventory().getItemInMainHand())
+                    && gunValues(player).rotationMode() != GravityGunSettings.RotationMode.DISABLED) {
+                beginSneakRotation(player, group);
+            }
+        } else if (group.sneakRotationActive) {
+            endSneakRotation(player, group, player.getLocation().getYaw());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void onSneakRotationLook(PlayerMoveEvent event) {
+        Player player = event.getPlayer();
+        HeldBlockGroup group = heldBlockGroups.get(player);
+        Location to = event.getTo();
+        if (group == null || to == null || !group.sneakRotationActive) return;
+
+        if (!player.isSneaking() || !isGravityGun(player.getInventory().getItemInMainHand())
+                || gunValues(player).rotationMode() == GravityGunSettings.RotationMode.DISABLED) {
+            endSneakRotation(player, group, event.getFrom().getYaw());
+            return;
+        }
+
+        Location from = event.getFrom();
+        float yawDelta = yawDelta(from.getYaw(), to.getYaw());
+        float pitchDelta = to.getPitch() - from.getPitch();
+        if (yawDelta != 0.0F || pitchDelta != 0.0F) {
+            Quaternionf yawRotation = new Quaternionf()
+                    .rotationY((float) Math.toRadians(-yawDelta * group.rotationSensitivityGesture));
+            double cameraYaw = Math.toRadians(group.cameraBaselineYaw);
+            Quaternionf pitchRotation = new Quaternionf()
+                    .rotationAxis((float) Math.toRadians(-pitchDelta * group.rotationSensitivityGesture),
+                            (float) Math.cos(cameraYaw), 0.0f, (float) Math.sin(cameraYaw));
+            Quaternionf delta = yawRotation.mul(pitchRotation);
+            group.gestureRotation.set(delta.mul(group.gestureRotation)).normalize();
+        }
+
+        if (group.rotationModeGesture == GravityGunSettings.RotationMode.LOCKED
+                && currentTick % group.cameraLockIntervalGesture == 0) {
+            Location lockedView = to.clone();
+            lockedView.setYaw(group.cameraBaselineYaw);
+            lockedView.setPitch(group.cameraBaselinePitch);
+            event.setTo(lockedView);
+        }
+    }
+
+    private void beginSneakRotation(Player player, HeldBlockGroup group) {
+        if (group.sneakRotationActive) return;
+        GravityGunSettings.Values values = gunValues(player);
+        if (values.rotationMode() == GravityGunSettings.RotationMode.DISABLED) return;
+        float yaw = player.getLocation().getYaw();
+        float pitch = player.getLocation().getPitch();
+        if (group.gestureRotationUsed) {
+            group.gestureRotation.set(heldBlockRotation(group, player));
+        } else {
+            float existingYaw = yawDelta(group.initialPlayerYaw, yaw);
+            group.gestureRotation.rotationY((float) Math.toRadians(-existingYaw));
+            group.gestureRotationUsed = true;
+        }
+        group.cameraBaselineYaw = yaw;
+        group.cameraBaselinePitch = pitch;
+        group.rotationModeGesture = values.rotationMode();
+        group.rotationSensitivityGesture = values.rotationSensitivity();
+        group.cameraLockIntervalGesture = values.rotationLockInterval();
+        group.rotationGizmoGesture = values.rotationGizmoEnabled();
+        group.normalYawAnchor = yaw;
+        group.sneakRotationActive = true;
+    }
+
+    private void restoreFreeLookCamera(Player player, HeldBlockGroup group) {
+        if (group.rotationModeGesture == GravityGunSettings.RotationMode.FREE_LOOK && player.isOnline()) {
+            player.setRotation(group.cameraBaselineYaw, group.cameraBaselinePitch);
+        }
+    }
+
+    private void endSneakRotation(Player player, HeldBlockGroup group, float currentYaw) {
+        group.sneakRotationActive = false;
+        clearRotationGizmo(group);
+        if (group.rotationModeGesture == GravityGunSettings.RotationMode.FREE_LOOK) {
+            group.normalYawAnchor = group.cameraBaselineYaw;
+            restoreFreeLookCamera(player, group);
+        } else {
+            group.normalYawAnchor = currentYaw;
+        }
     }
 
     @EventHandler
@@ -783,26 +1090,27 @@ public class Manager implements Listener {
         }
 
         if (right_key) {
-            RayTraceResult res = player.getWorld().rayTrace(player.getEyeLocation(), player.getEyeLocation().getDirection(), range, FluidCollisionMode.NEVER, true, 0.5, e -> e != player);
+            GravityGunSettings.Values gun = gunValues(player);
+            RayTraceResult res = player.getWorld().rayTrace(player.getEyeLocation(), player.getEyeLocation().getDirection(), gun.grabRange(), FluidCollisionMode.NEVER, true, 0.5, e -> e != player);
             if (res != null) {
                 if (res.getHitEntity() != null) {
                     Entity hit = fallingBlockService.resolveVisual(res.getHitEntity());
-                    if (isValidTarget(hit)) {
+                    if (isValidTarget(hit, gun)) {
                         grab(player, hit, item);
                         return;
                     }
-                } else if (res.getHitBlock() != null && allow_grab_blocks && isAllowMaterial(res.getHitBlock().getType())) {
+                } else if (res.getHitBlock() != null && gun.allowBlocks() && isAllowMaterial(res.getHitBlock().getType(), gun)) {
                     grabBlock(player, res.getHitBlock(), item);
                     return;
                 }
             } else {
                 // Попытка притягивания (Pull)
-                RayTraceResult pullRes = player.getWorld().rayTraceEntities(player.getEyeLocation(), player.getEyeLocation().getDirection(), pull_range, 1.0, e -> e != player && isValidTarget(e));
+                RayTraceResult pullRes = player.getWorld().rayTraceEntities(player.getEyeLocation(), player.getEyeLocation().getDirection(), gun.pullRange(), 1.0, e -> e != player && isValidTarget(e, gun));
                 if (pullRes != null && pullRes.getHitEntity() != null) {
                     pull(pullRes.getHitEntity(), player);
                     return;
                 } else {
-                    RayTraceResult entityRes = player.getWorld().rayTraceEntities(player.getEyeLocation(), player.getEyeLocation().getDirection(), range, 1.0, e -> e != player && isValidTarget(e));
+                    RayTraceResult entityRes = player.getWorld().rayTraceEntities(player.getEyeLocation(), player.getEyeLocation().getDirection(), gun.grabRange(), 1.0, e -> e != player && isValidTarget(e, gun));
                     if (entityRes != null && entityRes.getHitEntity() != null) {
                         grab(player, entityRes.getHitEntity(), item);
                         playerLastGrabTime.put(player, now);
@@ -843,17 +1151,23 @@ public class Manager implements Listener {
     }
 
     private boolean isValidTarget(Entity e) {
+        return isValidTarget(e, null);
+    }
+
+    private boolean isValidTarget(Entity e, GravityGunSettings.Values gun) {
         if (e == null) return false;
         if ((e instanceof BlockDisplay || e instanceof ItemDisplay)
                 && e.getPersistentDataContainer().has(keyGG_is_holding, PersistentDataType.BOOLEAN)) return false;
-        if (e instanceof Player && !allow_grab_player) return false;
-        if (!allow_grab_entities) return false;
-        return isAllowEntityType(e.getType());
+        if (gun == null) gun = GravityGun.gravityGunSettings.read(null);
+        if (e instanceof Player && !gun.allowPlayers()) return false;
+        if (!gun.allowEntities()) return false;
+        return isAllowEntityType(e.getType(), gun);
     }
 
     void grab(Player player, Entity entity, ItemStack gravityGun) {
+        GravityGunSettings.Values gun = GravityGun.gravityGunSettings.read(gravityGun);
         long now = System.currentTimeMillis();
-        if (playerLastGrabTime.containsKey(player) && (now - playerLastGrabTime.get(player)) < grab_cooldown * 1000) {
+        if (playerLastGrabTime.containsKey(player) && (now - playerLastGrabTime.get(player)) < gun.grabCooldown() * 1000) {
             return;
         }
         playerLastGrabTime.put(player, now);
@@ -870,7 +1184,7 @@ public class Manager implements Listener {
             }
         }
 
-        if (display_items_enabled && (entity instanceof Item || entity instanceof Projectile)) {
+        if (gun.displayItems() && (entity instanceof Item || entity instanceof Projectile)) {
             displayCapture = createHeldDisplayCapture(player, entity);
             if (displayCapture != null) {
                 entity = displayCapture.display != null ? displayCapture.display : displayCapture.source;
@@ -898,7 +1212,7 @@ public class Manager implements Listener {
                                 pdc_fb.get(keyInventoryData, PersistentDataType.STRING),
                                 pdc_fb.get(keyBlockExtraData, PersistentDataType.STRING),
                                 pdc_fb.getOrDefault(keyUseItemDisplay, PersistentDataType.BOOLEAN, false));
-                        Display display = spawnBlockDisplay(fallingBlock.getLocation(), part, fallingBlock.getBlockData());
+                        Display display = spawnBlockDisplay(fallingBlock.getLocation(), part, fallingBlock.getBlockData(), hold_display_interpolation_duration);
                         setHeldBlockData(display, part);
                         fallingBlockService.removeVisual(fallingBlock);
                         fallingBlock.remove();
@@ -935,7 +1249,7 @@ public class Manager implements Listener {
                             if (bedGroup && index > 0) continue;
                             BlockPart part = parts.get(index);
                             Location partLocation = rootLocation.clone().add(part.x, part.y, part.z);
-                            Display display = spawnBlockDisplay(partLocation, part, Bukkit.createBlockData(part.blockData));
+                            Display display = spawnBlockDisplay(partLocation, part, Bukkit.createBlockData(part.blockData), hold_display_interpolation_duration);
                             setHeldBlockData(display, part);
                             displays.add(display);
                             displayParts.add(index);
@@ -979,6 +1293,10 @@ public class Manager implements Listener {
         }
         if (carriedBlockGroup != null) {
             heldBlockGroups.put(player, carriedBlockGroup);
+            if (player.isSneaking()
+                    && gun.rotationMode() != GravityGunSettings.RotationMode.DISABLED) {
+                beginSneakRotation(player, carriedBlockGroup);
+            }
         }
         originalGravity.put(entity.getUniqueId(), entity.hasGravity());
         if (entity instanceof LivingEntity le) {
@@ -1018,6 +1336,7 @@ public class Manager implements Listener {
 
     @SuppressWarnings("removal")
     private HeldDisplayCapture createHeldDisplayCapture(Player player, Entity source) {
+        GravityGunSettings.Values gun = gunValues(player);
         EntitySnapshot snapshot;
         try {
             snapshot = source.createSnapshot();
@@ -1060,7 +1379,7 @@ public class Manager implements Listener {
                     entity.setPersistent(false);
                     entity.getPersistentDataContainer().set(keyGG_is_holding, PersistentDataType.BOOLEAN, true);
                 });
-                configureDisplayMovement(display, hold_display_interpolation_duration);
+                configureDisplayMovement(display, gun.holdInterpolation());
             }
             source.setNoPhysics(true);
             source.setGravity(false);
@@ -1176,7 +1495,8 @@ public class Manager implements Listener {
     }
 
     void pull(Entity entity, Player player) {
-        Vector vec = player.getLocation().toVector().subtract(entity.getLocation().toVector()).normalize().multiply(pull_force);
+        GravityGunSettings.Values gun = gunValues(player);
+        Vector vec = player.getLocation().toVector().subtract(entity.getLocation().toVector()).normalize().multiply(gun.pullForce());
         entity.setVelocity(vec);
         player.getWorld().playSound(player.getLocation(), Sound.BLOCK_AMETHYST_CLUSTER_HIT, 1f, 2f);
         spawnEntityEffect(entity, Particle.ENCHANT, 8, 0.2, 0.1);
@@ -1184,8 +1504,9 @@ public class Manager implements Listener {
 
     private void grabBlock(Player player, Block block, ItemStack gravityGun) {
         if (playerEntityMap.containsKey(player)) return;
+        GravityGunSettings.Values gun = GravityGun.gravityGunSettings.read(gravityGun);
         long now = System.currentTimeMillis();
-        if (now - playerLastGrabTime.getOrDefault(player, 0L) < grab_cooldown * 1000) return;
+        if (now - playerLastGrabTime.getOrDefault(player, 0L) < gun.grabCooldown() * 1000) return;
 
         List<Block> blocks = new ArrayList<>();
         blocks.add(block);
@@ -1244,7 +1565,8 @@ public class Manager implements Listener {
             if (bedGroup && index > 0) continue;
             BlockPart part = parts.get(index);
             Location displayLocation = blocks.get(index).getLocation().toCenterLocation();
-            Display display = spawnBlockDisplay(displayLocation, part, blockDataList.get(index));
+            Display display = spawnBlockDisplay(displayLocation, part, blockDataList.get(index),
+                    GravityGun.gravityGunSettings.read(gravityGun).holdInterpolation());
             displays.add(display);
             displayParts.add(index);
             setHeldBlockData(display, part);
@@ -1276,12 +1598,13 @@ public class Manager implements Listener {
         }
 
         for (Block partBlock : blocks) partBlock.setType(Material.AIR, false);
-        for (Block partBlock : blocks) partBlock.setType(Material.AIR, true);
 
         if (remainingChest != null && remainingChestData != null) {
             normalizeRemainingChest(remainingChest, remainingChestData, remainingChestInventory);
         }
 
+        List<Block> updatedBlocks = new ArrayList<>(blocks);
+        if (remainingChest != null) updatedBlocks.add(remainingChest);
         grab(player, rootDisplay, gravityGun);
         if (playerEntityMap.get(player) == rootDisplay) {
             HeldBlockGroup group = new HeldBlockGroup(parts, displays, displayParts,
@@ -1290,11 +1613,12 @@ public class Manager implements Listener {
         } else {
             displays.forEach(Entity::remove);
             for (int i = 0; i < blocks.size(); i++) {
-                blocks.get(i).setBlockData(Bukkit.createBlockData(parts.get(i).blockData), true);
+                blocks.get(i).setBlockData(Bukkit.createBlockData(parts.get(i).blockData), false);
                 blockStateService.restoreInventory(blocks.get(i), parts.get(i).inventoryData);
                 blockStateService.restoreExtraData(blocks.get(i), parts.get(i).extraData);
             }
         }
+        BlockPhysicsUpdates.updateNeighbors(plugin, updatedBlocks);
     }
 
     private Vector bedVisualOffset(List<BlockPart> parts, boolean bedGroup) {
@@ -1474,7 +1798,7 @@ public class Manager implements Listener {
         return !original.equals(data.getAsString());
     }
 
-    private Display spawnBlockDisplay(Location location, BlockPart part, BlockData data) {
+    private Display spawnBlockDisplay(Location location, BlockPart part, BlockData data, int interpolation) {
         Display display;
         if (part.itemDisplay) {
             ItemDisplay itemDisplay = location.getWorld().spawn(location, ItemDisplay.class, entity -> {
@@ -1487,7 +1811,7 @@ public class Manager implements Listener {
             display = blockDisplay;
         }
 
-        configureDisplayMovement(display, hold_display_interpolation_duration);
+        configureDisplayMovement(display, interpolation);
         applyDisplayTransform(display, part, data, itemDisplayBaseRotation(part, data));
         setHeldBlockData(display, part);
         return display;
@@ -1591,6 +1915,26 @@ public class Manager implements Listener {
         } else {
             translation = new Vector3f(-0.5f, -0.5f, -0.5f).rotate(rotation);
         }
+        display.setTransformation(new Transformation(translation, rotation,
+                new Vector3f(1.0f, 1.0f, 1.0f), new Quaternionf()));
+    }
+
+    private void applyDisplayTransform(Display display, BlockPart part, BlockData data,
+                                       Quaternionf objectRotation, float baseAngleDegrees) {
+        Quaternionf baseRotation = new Quaternionf().rotationY((float) Math.toRadians(baseAngleDegrees));
+        Vector3f translation;
+        if (part.itemDisplay) {
+            translation = new Vector3f();
+            if (isCopperGolemStatue(data)) {
+                baseRotation.rotateZ((float) Math.PI);
+                translation.set(0.0f, 0.5f, 0.0f).rotate(objectRotation);
+            }
+        } else {
+            translation = new Vector3f(-0.5f, -0.5f, -0.5f);
+        }
+
+        Quaternionf rotation = new Quaternionf(objectRotation).mul(baseRotation);
+        if (!part.itemDisplay) translation.rotate(rotation);
         display.setTransformation(new Transformation(translation, rotation,
                 new Vector3f(1.0f, 1.0f, 1.0f), new Quaternionf()));
     }
@@ -1751,36 +2095,586 @@ public class Manager implements Listener {
         };
     }
 
+    private Vector rotatePartOffset(BlockPart part, Quaternionf rotation) {
+        if (isYawOnlyRotation(rotation)) {
+            return rotatePartOffset(part, yawRotationSteps(rotation));
+        }
+        Vector transformed = transformVector(rotation, new Vector(part.x, part.y, part.z));
+        return new Vector(Math.round(transformed.getX()), Math.round(transformed.getY()),
+                Math.round(transformed.getZ()));
+    }
+
     private BlockData orientBlockData(BlockPart part, int steps) {
         BlockData data = Bukkit.createBlockData(part.blockData);
         data.rotate(structureRotation(steps));
         return data;
     }
 
+    private BlockData orientBlockData(BlockPart part, Quaternionf rotation) {
+        BlockData data = Bukkit.createBlockData(part.blockData);
+        Quaternionf snapped = snapCubeRotation(rotation);
+        if (isYawOnlyRotation(snapped)) {
+            data.rotate(structureRotation(yawRotationSteps(snapped)));
+            return data;
+        }
+
+        if (data instanceof org.bukkit.block.data.Directional directional) {
+            BlockFace facing = closestFace(snapped, directional.getFacing(), directional.getFaces());
+            if (facing != null) directional.setFacing(facing);
+        }
+        if (data instanceof org.bukkit.block.data.Rotatable rotatable) {
+            List<BlockFace> horizontalFaces = Arrays.stream(BlockFace.values())
+                    .filter(face -> face != BlockFace.SELF && face.getModY() == 0)
+                    .toList();
+            BlockFace facing = closestFace(snapped, rotatable.getRotation(), horizontalFaces);
+            if (facing != null) rotatable.setRotation(facing);
+        }
+        if (data instanceof org.bukkit.block.data.Orientable orientable) {
+            Vector3f axis = switch (orientable.getAxis()) {
+                case X -> new Vector3f(1.0f, 0.0f, 0.0f);
+                case Y -> new Vector3f(0.0f, 1.0f, 0.0f);
+                case Z -> new Vector3f(0.0f, 0.0f, 1.0f);
+            };
+            snapped.transform(axis);
+            float x = Math.abs(axis.x), y = Math.abs(axis.y), z = Math.abs(axis.z);
+            orientable.setAxis(x >= y && x >= z ? org.bukkit.Axis.X
+                    : y >= z ? org.bukkit.Axis.Y : org.bukkit.Axis.Z);
+        }
+        return data;
+    }
+
+    private BlockFace closestFace(Quaternionf rotation, BlockFace original, Collection<BlockFace> candidates) {
+        Vector3f direction = new Vector3f(original.getModX(), original.getModY(), original.getModZ());
+        rotation.transform(direction);
+        if (direction.lengthSquared() < 1.0E-6f) return null;
+        direction.normalize();
+
+        BlockFace closest = null;
+        float closestDot = -Float.MAX_VALUE;
+        for (BlockFace candidate : candidates) {
+            if (candidate == BlockFace.SELF) continue;
+            Vector3f candidateDirection = new Vector3f(
+                    candidate.getModX(), candidate.getModY(), candidate.getModZ());
+            if (candidateDirection.lengthSquared() == 0.0f) continue;
+            candidateDirection.normalize();
+            float dot = RotationMath.vectorDot(
+                    direction.x, direction.y, direction.z,
+                    candidateDirection.x, candidateDirection.y, candidateDirection.z);
+            if (dot > closestDot) {
+                closestDot = dot;
+                closest = candidate;
+            }
+        }
+        return closest;
+    }
+
+    private Quaternionf snapCubeRotation(Quaternionf rotation) {
+        Quaternionf normalized = new Quaternionf(rotation).normalize();
+        Quaternionf closest = new Quaternionf();
+        float closestDot = -1.0f;
+        for (int x = 0; x < 4; x++) {
+            for (int y = 0; y < 4; y++) {
+                for (int z = 0; z < 4; z++) {
+                    Quaternionf candidate = new Quaternionf()
+                            .rotationX((float) (x * Math.PI / 2.0))
+                            .rotateY((float) (y * Math.PI / 2.0))
+                            .rotateZ((float) (z * Math.PI / 2.0));
+                    float dot = Math.abs(RotationMath.quaternionDot(
+                            normalized.x, normalized.y, normalized.z, normalized.w,
+                            candidate.x, candidate.y, candidate.z, candidate.w));
+                    if (dot > closestDot) {
+                        closestDot = dot;
+                        closest.set(candidate);
+                    }
+                }
+            }
+        }
+        return closest.normalize();
+    }
+
+    private Quaternionf snapYawRotation(Quaternionf rotation) {
+        Quaternionf normalized = new Quaternionf(rotation).normalize();
+        Quaternionf closest = new Quaternionf();
+        float closestDot = -1.0f;
+        for (int step = 0; step < 4; step++) {
+            Quaternionf candidate = new Quaternionf().rotationY((float) (step * Math.PI / 2.0));
+            float dot = Math.abs(RotationMath.quaternionDot(
+                    normalized.x, normalized.y, normalized.z, normalized.w,
+                    candidate.x, candidate.y, candidate.z, candidate.w));
+            if (dot > closestDot) {
+                closestDot = dot;
+                closest.set(candidate);
+            }
+        }
+        return closest.normalize();
+    }
+
+    private boolean requiresHorizontalGroupRotation(List<BlockPart> parts) {
+        return parts.size() > 1 && parts.stream().anyMatch(part -> {
+            BlockData data = Bukkit.createBlockData(part.blockData);
+            return data instanceof Bed || data instanceof org.bukkit.block.data.type.Door
+                    || data instanceof org.bukkit.block.data.type.Chest;
+        });
+    }
+
+    private boolean isYawOnlyRotation(Quaternionf rotation) {
+        Vector3f up = rotation.transform(new Vector3f(0.0f, 1.0f, 0.0f));
+        return Math.abs(up.x) < 1.0E-4f && Math.abs(up.z) < 1.0E-4f && up.y > 0.999f;
+    }
+
+    private int yawRotationSteps(Quaternionf rotation) {
+        Vector3f right = rotation.transform(new Vector3f(1.0f, 0.0f, 0.0f));
+        return Math.round((float) Math.toDegrees(Math.atan2(right.z, right.x)) / 90.0f);
+    }
+
     private int heldRotationSteps(HeldBlockGroup group, Player player) {
         return rotationSteps(group.initialPlayerYaw, player.getLocation().getYaw());
+    }
+
+    private Quaternionf heldBlockRotation(HeldBlockGroup group, Player player) {
+        float currentYaw = player.getLocation().getYaw();
+        if (!group.gestureRotationUsed) {
+            return new Quaternionf().rotationY((float) Math.toRadians(
+                    -yawDelta(group.initialPlayerYaw, currentYaw)));
+        }
+
+        Quaternionf rotation = new Quaternionf(group.gestureRotation);
+        if (group.sneakRotationActive
+                && group.rotationModeGesture == GravityGunSettings.RotationMode.FREE_LOOK) {
+            Quaternionf cameraRotation = cameraDeltaRotation(group, player);
+            rotation = cameraRotation.mul(rotation);
+        } else if (!group.sneakRotationActive) {
+            Quaternionf normalLookRotation = new Quaternionf().rotationY((float) Math.toRadians(
+                    -yawDelta(group.normalYawAnchor, currentYaw)));
+            rotation = normalLookRotation.mul(rotation);
+        }
+        return rotation.normalize();
+    }
+
+    private Quaternionf cameraDeltaRotation(HeldBlockGroup group, Player player) {
+        float currentYaw = player.getLocation().getYaw();
+        float currentPitch = player.getLocation().getPitch();
+        float yawDelta = yawDelta(group.cameraBaselineYaw, currentYaw);
+        float pitchDelta = currentPitch - group.cameraBaselinePitch;
+        Quaternionf yawRotation = new Quaternionf().rotationY((float) Math.toRadians(-yawDelta));
+        double cameraYaw = Math.toRadians(group.cameraBaselineYaw);
+        Quaternionf pitchRotation = new Quaternionf()
+                .rotationAxis((float) Math.toRadians(-pitchDelta),
+                        (float) Math.cos(cameraYaw), 0.0f, (float) Math.sin(cameraYaw));
+        return yawRotation.mul(pitchRotation).normalize();
     }
 
     private void updateHeldBlockGroup(Player player, Location rootLocation) {
         HeldBlockGroup group = heldBlockGroups.get(player);
         if (group == null) return;
 
-        float delta = yawDelta(group.initialPlayerYaw, player.getLocation().getYaw());
-        Vector visualOffset = rotateVectorY(group.rootVisualOffset, -delta);
+        Quaternionf rotation = heldBlockRotation(group, player);
+        Vector visualOffset = transformVector(rotation, group.rootVisualOffset);
         for (int index = 0; index < group.displays.size(); index++) {
             BlockPart part = group.parts.get(group.displayParts.get(index));
             Display display = group.displays.get(index);
             BlockData data = Bukkit.createBlockData(part.blockData);
 
-            float angle = itemDisplayBaseRotation(part, data) - delta;
-            applyDisplayTransform(display, part, data, angle);
+            applyDisplayTransform(display, part, data, rotation, itemDisplayBaseRotation(part, data));
 
-            Vector offset = rotateVectorY(new Vector(part.x, part.y, part.z), -delta).add(visualOffset);
+            Vector offset = transformVector(rotation, new Vector(part.x, part.y, part.z)).add(visualOffset);
             Location displayLocation = rootLocation.clone().add(offset);
             displayLocation.setYaw(0.0F);
             displayLocation.setPitch(0.0F);
             display.teleport(displayLocation);
         }
+        if (group.sneakRotationActive && group.rotationGizmoGesture) {
+            Location gizmoCenter = rootLocation.clone().add(visualOffset);
+            updateRotationGizmo(group, gizmoCenter, rotation);
+        }
+        if (chest_attachment_enabled) updateChestMergePreview(player, group, rootLocation);
+        if (block_attachment_enabled) updateBlockAttachmentPreview(player, group, rootLocation);
+    }
+
+    private List<BlockPart> rotatedPartsForRelease(HeldBlockGroup group, Player player) {
+        Quaternionf rotation = heldBlockRotation(group, player);
+        boolean freeRotation = group.gestureRotationUsed;
+        Quaternionf snappedRotation = freeRotation
+                ? requiresHorizontalGroupRotation(group.parts)
+                ? snapYawRotation(rotation) : snapCubeRotation(rotation)
+                : null;
+        int steps = freeRotation ? 0 : heldRotationSteps(group, player);
+        return rotateBlockParts(group.parts, freeRotation, snappedRotation, steps);
+    }
+
+    private List<BlockPart> rotateBlockParts(List<BlockPart> parts, boolean freeRotation,
+                                             Quaternionf snappedRotation, int steps) {
+        List<BlockPart> rotatedParts = new ArrayList<>(parts.size());
+        for (BlockPart part : parts) {
+            Vector offset = freeRotation
+                    ? rotatePartOffset(part, snappedRotation)
+                    : rotatePartOffset(part, steps);
+            BlockData data = freeRotation
+                    ? orientBlockData(part, snappedRotation)
+                    : orientBlockData(part, steps);
+            rotatedParts.add(new BlockPart(
+                    (int) offset.getX(), (int) offset.getY(), (int) offset.getZ(),
+                    data.getAsString(), part.inventoryData, part.extraData, part.itemDisplay
+            ));
+        }
+        return rotatedParts;
+    }
+
+    private void updateChestMergePreview(Player player, HeldBlockGroup group, Location heldLocation) {
+        if (currentTick % 2 != 0 || !chest_attachment_enabled || !isSingleHeldChest(group)) return;
+        List<ChestMergeCandidate> candidates = findChestMergeCandidates(group, heldLocation);
+        ChestMergeCandidate active = activeChestMergeCandidate(candidates, heldLocation);
+        Set<Block> shownChests = new HashSet<>();
+        for (ChestMergeCandidate candidate : candidates) {
+            if (!shownChests.contains(candidate.chestBlock())
+                    && shownChests.size() >= ATTACHMENT_MAX_PREVIEWS) continue;
+            shownChests.add(candidate.chestBlock());
+            Color color = candidate.equals(active)
+                    ? Color.fromRGB(40, 255, 70) : Color.fromRGB(255, 45, 45);
+            drawChestMergeOutline(player, candidate, color);
+        }
+    }
+
+    private ChestMergeCandidate activeChestMergeCandidate(
+            List<ChestMergeCandidate> candidates, Location heldLocation) {
+        return candidates.stream()
+                .filter(candidate -> isChestEnteringSlot(heldLocation, candidate))
+                .findFirst().orElse(null);
+    }
+
+    private boolean isChestEnteringSlot(Location heldLocation, ChestMergeCandidate candidate) {
+        Location targetCenter = candidate.targetBlock().getLocation().add(0.5, 0.5, 0.5);
+        double acrossSide = candidate.side().getModX() != 0
+                ? Math.abs(heldLocation.getZ() - targetCenter.getZ())
+                : Math.abs(heldLocation.getX() - targetCenter.getX());
+        Block chestBlock = candidate.chestBlock();
+        BlockFace side = candidate.side();
+        double sidePlane = side.getModX() != 0
+                ? chestBlock.getX() + (side.getModX() > 0 ? 1.0 : 0.0)
+                : chestBlock.getZ() + (side.getModZ() > 0 ? 1.0 : 0.0);
+        double heldSidePosition = side.getModX() != 0 ? heldLocation.getX() : heldLocation.getZ();
+        int sideDirection = side.getModX() != 0 ? side.getModX() : side.getModZ();
+        double distanceFromSide = (heldSidePosition - sidePlane) * sideDirection;
+        return isCenteredOnAttachmentFace(distanceFromSide)
+                && acrossSide <= ATTACHMENT_ALIGNMENT_THRESHOLD
+                && Math.abs(heldLocation.getY() - targetCenter.getY())
+                <= ATTACHMENT_ALIGNMENT_THRESHOLD;
+    }
+
+    private boolean isCenteredOnAttachmentFace(double distanceFromSide) {
+        return distanceFromSide >= -ATTACHMENT_FACE_CENTER_TOLERANCE
+                && distanceFromSide <= ATTACHMENT_FACE_CENTER_TOLERANCE;
+    }
+
+    private boolean isSingleHeldChest(HeldBlockGroup group) {
+        if (group.parts.size() != 1) return false;
+        BlockData data = Bukkit.createBlockData(group.parts.getFirst().blockData);
+        return data instanceof Chest chest && chest.getType() == Chest.Type.SINGLE;
+    }
+
+    private void updateBlockAttachmentPreview(Player player, HeldBlockGroup group, Location heldLocation) {
+        if (currentTick % 2 != 0 || !block_attachment_enabled) return;
+        List<BlockPart> placementParts = rotatedPartsForRelease(group, player);
+        Location placementAnchor = heldLocation.clone().subtract(
+                releaseVisualOffset(group, player));
+        int shown = 0;
+        for (BlockAttachmentCandidate candidate : findBlockAttachmentCandidates(placementParts, placementAnchor)) {
+            if (!isBlockEnteringSlot(placementAnchor, candidate)) continue;
+            drawBlockAttachmentOutline(player, candidate.targetBlock(), candidate.face(),
+                    Color.fromRGB(40, 255, 70));
+            if (++shown >= ATTACHMENT_MAX_PREVIEWS) break;
+        }
+    }
+
+    private Vector releaseVisualOffset(HeldBlockGroup group, Player player) {
+        if (!group.gestureRotationUsed) {
+            return rotateVectorY(group.rootVisualOffset,
+                    -yawDelta(group.initialPlayerYaw, player.getLocation().getYaw()));
+        }
+        Quaternionf rotation = heldBlockRotation(group, player);
+        Quaternionf snappedRotation = requiresHorizontalGroupRotation(group.parts)
+                ? snapYawRotation(rotation) : snapCubeRotation(rotation);
+        return transformVector(snappedRotation, group.rootVisualOffset);
+    }
+
+    private List<BlockAttachmentCandidate> findBlockAttachmentCandidates(
+            List<BlockPart> parts, Location heldLocation) {
+        if (parts.isEmpty()) return List.of();
+        World world = heldLocation.getWorld();
+        if (world == null) return List.of();
+
+        List<BlockAttachmentCandidate> candidates = new ArrayList<>();
+        for (BlockPart contactPart : parts) {
+            boolean carriedChest = Bukkit.createBlockData(contactPart.blockData) instanceof Chest;
+            double partX = heldLocation.getX() + contactPart.x;
+            double partY = heldLocation.getY() + contactPart.y;
+            double partZ = heldLocation.getZ() + contactPart.z;
+            int centerX = Location.locToBlock(partX);
+            int centerY = Location.locToBlock(partY);
+            int centerZ = Location.locToBlock(partZ);
+            for (int x = centerX - 2; x <= centerX + 2; x++) {
+                for (int y = centerY - 2; y <= centerY + 2; y++) {
+                    for (int z = centerZ - 2; z <= centerZ + 2; z++) {
+                        if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
+                        Block targetBlock = world.getBlockAt(x, y, z);
+                        if (!targetBlock.getType().isSolid()) continue;
+                        if (carriedChest && targetBlock.getBlockData() instanceof Chest) continue;
+                        double distanceSquared = targetBlock.getLocation().add(0.5, 0.5, 0.5)
+                                .distanceSquared(new Location(world, partX, partY, partZ));
+                        if (distanceSquared > ATTACHMENT_SEARCH_RADIUS * ATTACHMENT_SEARCH_RADIUS) continue;
+
+                        for (BlockFace face : ATTACHMENT_FACES) {
+                            Block targetCell = targetBlock.getRelative(face);
+                            Block anchorBlock = targetCell.getRelative(
+                                    -contactPart.x, -contactPart.y, -contactPart.z);
+                            if (!canPlaceAttachmentAt(world, anchorBlock, parts)) continue;
+                            candidates.add(new BlockAttachmentCandidate(
+                                    targetBlock, face, anchorBlock, contactPart, distanceSquared));
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(BlockAttachmentCandidate::distanceSquared)
+                .thenComparingInt(candidate -> candidate.targetBlock().getX())
+                .thenComparingInt(candidate -> candidate.targetBlock().getY())
+                .thenComparingInt(candidate -> candidate.targetBlock().getZ())
+                .thenComparingInt(candidate -> candidate.face().getModX())
+                .thenComparingInt(candidate -> candidate.face().getModY())
+                .thenComparingInt(candidate -> candidate.face().getModZ()));
+        return candidates;
+    }
+
+    private boolean canPlaceAttachmentAt(World world, Block anchorBlock, List<BlockPart> parts) {
+        Set<Block> occupiedCells = new HashSet<>();
+        for (BlockPart part : parts) {
+            Block cell = anchorBlock.getRelative(part.x, part.y, part.z);
+            if (cell.getY() < world.getMinHeight() || cell.getY() >= world.getMaxHeight()
+                    || !world.isChunkLoaded(cell.getX() >> 4, cell.getZ() >> 4)
+                    || !cell.getType().isAir()
+                    || !occupiedCells.add(cell)) return false;
+        }
+        return true;
+    }
+
+    private boolean isBlockEnteringSlot(Location heldLocation, BlockAttachmentCandidate candidate) {
+        BlockPart contact = candidate.contactPart();
+        double[] held = {
+                heldLocation.getX() + contact.x,
+                heldLocation.getY() + contact.y,
+                heldLocation.getZ() + contact.z
+        };
+        Block target = candidate.targetBlock();
+        BlockFace face = candidate.face();
+        int normalAxis = face.getModX() != 0 ? 0 : face.getModY() != 0 ? 1 : 2;
+        int direction = face.getModX() != 0 ? face.getModX()
+                : face.getModY() != 0 ? face.getModY() : face.getModZ();
+        int[] blockCoordinates = {target.getX(), target.getY(), target.getZ()};
+        double sidePlane = blockCoordinates[normalAxis] + (direction > 0 ? 1.0 : 0.0);
+        double distanceFromSide = (held[normalAxis] - sidePlane) * direction;
+        if (!isCenteredOnAttachmentFace(distanceFromSide)) return false;
+
+        for (int axis = 0; axis < 3; axis++) {
+            if (axis != normalAxis
+                    && Math.abs(held[axis] - (blockCoordinates[axis] + 0.5))
+                    > ATTACHMENT_ALIGNMENT_THRESHOLD) return false;
+        }
+        return true;
+    }
+
+    private void drawBlockAttachmentOutline(Player player, Block block, BlockFace face, Color color) {
+        int normalAxis = face.getModX() != 0 ? 0 : face.getModY() != 0 ? 1 : 2;
+        int firstAxis = (normalAxis + 1) % 3;
+        int secondAxis = (normalAxis + 2) % 3;
+        int direction = face.getModX() != 0 ? face.getModX()
+                : face.getModY() != 0 ? face.getModY() : face.getModZ();
+        int[] coordinates = {block.getX(), block.getY(), block.getZ()};
+        double overhang = ATTACHMENT_OUTLINE_OVERHANG;
+        double[] low = {block.getX() - overhang, block.getY() - overhang, block.getZ() - overhang};
+        double[] high = {block.getX() + 1.0 + overhang,
+                block.getY() + 1.0 + overhang, block.getZ() + 1.0 + overhang};
+        double plane = coordinates[normalAxis] + (direction > 0 ? 1.0 : 0.0) + direction * overhang;
+        Particle.DustOptions dust = new Particle.DustOptions(color, 1.0f);
+
+        for (int step = 0; step <= 8; step++) {
+            double first = low[firstAxis] + (high[firstAxis] - low[firstAxis]) * step / 8.0;
+            double second = low[secondAxis] + (high[secondAxis] - low[secondAxis]) * step / 8.0;
+            spawnFaceOutlineParticle(player, normalAxis, firstAxis, secondAxis,
+                    plane, first, low[secondAxis], dust);
+            spawnFaceOutlineParticle(player, normalAxis, firstAxis, secondAxis,
+                    plane, first, high[secondAxis], dust);
+            spawnFaceOutlineParticle(player, normalAxis, firstAxis, secondAxis,
+                    plane, low[firstAxis], second, dust);
+            spawnFaceOutlineParticle(player, normalAxis, firstAxis, secondAxis,
+                    plane, high[firstAxis], second, dust);
+        }
+    }
+
+    private void spawnFaceOutlineParticle(Player player, int normalAxis, int firstAxis, int secondAxis,
+                                          double plane, double first, double second,
+                                          Particle.DustOptions dust) {
+        double[] point = new double[3];
+        point[normalAxis] = plane;
+        point[firstAxis] = first;
+        point[secondAxis] = second;
+        player.spawnParticle(Particle.DUST, point[0], point[1], point[2], 1, dust);
+    }
+
+    private List<ChestMergeCandidate> findChestMergeCandidates(
+            HeldBlockGroup group, Location heldLocation) {
+        if (!isSingleHeldChest(group)) return List.of();
+        Material material = Bukkit.createBlockData(group.parts.getFirst().blockData).getMaterial();
+        World world = heldLocation.getWorld();
+        if (world == null) return List.of();
+
+        int centerX = heldLocation.getBlockX();
+        int centerY = heldLocation.getBlockY();
+        int centerZ = heldLocation.getBlockZ();
+        List<ChestMergeCandidate> candidates = new ArrayList<>();
+        for (int x = centerX - 2; x <= centerX + 2; x++) {
+            for (int y = centerY - 2; y <= centerY + 2; y++) {
+                for (int z = centerZ - 2; z <= centerZ + 2; z++) {
+                    if (!world.isChunkLoaded(x >> 4, z >> 4)) continue;
+                    Block chestBlock = world.getBlockAt(x, y, z);
+                    if (!(chestBlock.getBlockData() instanceof Chest chestData)
+                            || chestData.getType() != Chest.Type.SINGLE
+                            || chestBlock.getType() != material) continue;
+
+                    double chestDistanceSquared = heldLocation.distanceSquared(
+                            chestBlock.getLocation().add(0.5, 0.5, 0.5));
+                    if (chestDistanceSquared > ATTACHMENT_SEARCH_RADIUS * ATTACHMENT_SEARCH_RADIUS) continue;
+
+                    for (int direction : new int[]{-1, 1}) {
+                        BlockFace side = rotateHorizontal(chestData.getFacing(), direction);
+                        Block targetBlock = chestBlock.getRelative(side);
+                        if (!canAttachChestAt(chestBlock, targetBlock)) continue;
+                        double distanceSquared = heldLocation.distanceSquared(
+                                targetBlock.getLocation().add(0.5, 0.5, 0.5));
+                        candidates.add(new ChestMergeCandidate(
+                                chestBlock, targetBlock, side, distanceSquared));
+                    }
+                }
+            }
+        }
+        candidates.sort(Comparator.comparingDouble(ChestMergeCandidate::distanceSquared)
+                .thenComparingInt(candidate -> candidate.chestBlock().getX())
+                .thenComparingInt(candidate -> candidate.chestBlock().getY())
+                .thenComparingInt(candidate -> candidate.chestBlock().getZ())
+                .thenComparingInt(candidate -> candidate.side().getModX())
+                .thenComparingInt(candidate -> candidate.side().getModZ()));
+        return candidates;
+    }
+
+    private boolean canAttachChestAt(Block chestBlock, Block targetBlock) {
+        if (!targetBlock.getWorld().isChunkLoaded(
+                    targetBlock.getX() >> 4, targetBlock.getZ() >> 4)
+                || !chestBlock.getRelative(BlockFace.DOWN).getType().isSolid()
+                || !targetBlock.getType().isAir()
+                || !targetBlock.getRelative(BlockFace.DOWN).getType().isSolid()) return false;
+        return true;
+    }
+
+    private void drawChestMergeOutline(Player player, ChestMergeCandidate candidate, Color color) {
+        Block chest = candidate.chestBlock();
+        BlockFace side = candidate.side();
+        double overhang = ATTACHMENT_OUTLINE_OVERHANG;
+        double faceX = chest.getX() + (side.getModX() > 0 ? 1.0 + overhang : -overhang);
+        double faceZ = chest.getZ() + (side.getModZ() > 0 ? 1.0 + overhang : -overhang);
+        double lowY = chest.getY() - overhang;
+        double highY = chest.getY() + 1.0 + overhang;
+        double lowAcross = side.getModX() != 0
+                ? chest.getZ() - overhang : chest.getX() - overhang;
+        double highAcross = side.getModX() != 0
+                ? chest.getZ() + 1.0 + overhang : chest.getX() + 1.0 + overhang;
+        Particle.DustOptions dust = new Particle.DustOptions(color, 1.0f);
+
+        for (int step = 0; step <= 8; step++) {
+            double across = lowAcross + (highAcross - lowAcross) * step / 8.0;
+            double height = lowY + (highY - lowY) * step / 8.0;
+            spawnChestOutlineParticle(player, side, faceX, faceZ, across, lowY, dust);
+            spawnChestOutlineParticle(player, side, faceX, faceZ, across, highY, dust);
+            spawnChestOutlineParticle(player, side, faceX, faceZ, lowAcross, height, dust);
+            spawnChestOutlineParticle(player, side, faceX, faceZ, highAcross, height, dust);
+        }
+    }
+
+    private void spawnChestOutlineParticle(Player player, BlockFace side, double faceX, double faceZ,
+                                           double across, double height, Particle.DustOptions dust) {
+        double x = side.getModX() != 0 ? faceX : across;
+        double z = side.getModZ() != 0 ? faceZ : across;
+        player.spawnParticle(Particle.DUST, x, height, z, 1, dust);
+    }
+
+    private void updateRotationGizmo(HeldBlockGroup group, Location center, Quaternionf rotation) {
+        double extent = group.parts.stream()
+                .mapToDouble(part -> Math.max(Math.abs(part.x), Math.max(Math.abs(part.y), Math.abs(part.z))))
+                .max().orElse(0.0);
+        float radius = (float) (Math.max(0.65, Math.min(1.5, extent + 0.35)) * 1.5);
+        for (int axis = 0; axis < 3; axis++) {
+            for (int point = 0; point < ROTATION_GIZMO_SEGMENTS; point++) {
+                double angle = 2.0 * Math.PI * point / ROTATION_GIZMO_SEGMENTS;
+                float a = (float) (radius * Math.cos(angle));
+                float b = (float) (radius * Math.sin(angle));
+                Vector local = switch (axis) {
+                    case 0 -> new Vector(0.0, a, b);
+                    case 1 -> new Vector(a, 0.0, b);
+                    default -> new Vector(a, b, 0.0);
+                };
+                Vector tangent = switch (axis) {
+                    case 0 -> new Vector(0.0, -Math.sin(angle), Math.cos(angle));
+                    case 1 -> new Vector(-Math.sin(angle), 0.0, Math.cos(angle));
+                    default -> new Vector(-Math.sin(angle), Math.cos(angle), 0.0);
+                };
+                int index = axis * ROTATION_GIZMO_SEGMENTS + point;
+                BlockDisplay display = rotationGizmoDisplay(group, center, index);
+                Location displayLocation = center.clone().add(transformVector(rotation, local));
+                displayLocation.setYaw(0.0f);
+                displayLocation.setPitch(0.0f);
+                display.teleport(displayLocation);
+                Vector3f tangentDirection = new Vector3f(
+                        (float) tangent.getX(), (float) tangent.getY(), (float) tangent.getZ());
+                rotation.transform(tangentDirection);
+                Quaternionf segmentRotation = new Quaternionf().rotationTo(
+                        new Vector3f(0.0f, 0.0f, 1.0f), tangentDirection.normalize());
+                float segmentLength = (float) (2.0 * radius
+                        * Math.sin(Math.PI / ROTATION_GIZMO_SEGMENTS));
+                Vector3f translation = new Vector3f(
+                        -0.0375f, -0.0375f, -segmentLength / 2.0f);
+                segmentRotation.transform(translation);
+                display.setTransformation(new Transformation(
+                        translation,
+                        segmentRotation,
+                        new Vector3f(0.075f, 0.075f, segmentLength),
+                        new Quaternionf()));
+            }
+        }
+    }
+
+    private BlockDisplay rotationGizmoDisplay(HeldBlockGroup group, Location location, int index) {
+        while (group.rotationGizmoDisplays.size() <= index) {
+            int axis = group.rotationGizmoDisplays.size() / ROTATION_GIZMO_SEGMENTS;
+            BlockDisplay display = location.getWorld().spawn(location, BlockDisplay.class, entity -> {
+                entity.setBlock(Bukkit.createBlockData(ROTATION_GIZMO_BLOCKS[axis]));
+                entity.setPersistent(false);
+                entity.setGravity(false);
+                entity.setInterpolationDelay(0);
+                entity.setInterpolationDuration(0);
+            });
+            group.rotationGizmoDisplays.add(display);
+        }
+        BlockDisplay display = group.rotationGizmoDisplays.get(index);
+        if (display.getWorld() != location.getWorld()) {
+            clearRotationGizmo(group);
+            return rotationGizmoDisplay(group, location, index);
+        }
+        return display;
+    }
+
+    private void clearRotationGizmo(HeldBlockGroup group) {
+        for (BlockDisplay display : group.rotationGizmoDisplays) {
+            if (display.isValid()) display.remove();
+        }
+        group.rotationGizmoDisplays.clear();
     }
 
     private Vector rotateVectorY(Vector vector, float degrees) {
@@ -1794,10 +2688,17 @@ public class Manager implements Listener {
         );
     }
 
+    private Vector transformVector(Quaternionf rotation, Vector vector) {
+        Vector3f transformed = rotation.transform(new Vector3f(
+                (float) vector.getX(), (float) vector.getY(), (float) vector.getZ()));
+        return new Vector(transformed.x, transformed.y, transformed.z);
+    }
+
     private void launch(Player player) {
         Entity e = release(player, false);
         if (e != null) {
-            Vector velocity = player.getEyeLocation().getDirection().multiply(launch_power).add(e.getVelocity());
+            double launchPower = gunValues(player).launchPower();
+            Vector velocity = player.getEyeLocation().getDirection().multiply(launchPower).add(e.getVelocity());
             e.setVelocity(velocity);
             fallingBlockService.applyGroupVelocity(e, velocity);
             fallingBlockService.trackGroupImpacts(e);
@@ -1807,7 +2708,7 @@ public class Manager implements Listener {
     }
     private void launch(Player player, Entity entity) {
         if (entity != null) {
-            entity.setVelocity(player.getEyeLocation().getDirection().multiply(launch_power));
+            entity.setVelocity(player.getEyeLocation().getDirection().multiply(gunValues(player).launchPower()));
             fallingBlockService.applyGroupVelocity(entity, entity.getVelocity());
             fallingBlockService.trackGroupImpacts(entity);
             player.getWorld().playSound(player.getLocation(), Sound.ENTITY_FIREWORK_ROCKET_BLAST, 1f, 0.5f);
@@ -1828,6 +2729,10 @@ public class Manager implements Listener {
 
         Entity entity = this.playerEntityMap.get(player);
         if (entity == null) return null;
+        if (heldBlockGroup != null && heldBlockGroup.sneakRotationActive) {
+            endSneakRotation(player, heldBlockGroup, player.getLocation().getYaw());
+        }
+        if (heldBlockGroup != null) clearRotationGizmo(heldBlockGroup);
         if (displayCapture != null) {
             entity = restoreDisplayCapture(player, displayCapture, entity.getLocation());
             if (entity == null) return null;
@@ -1888,11 +2793,17 @@ public class Manager implements Listener {
                     pdc.get(keyBlockExtraData, PersistentDataType.STRING),
                     pdc.getOrDefault(keyUseItemDisplay, PersistentDataType.BOOLEAN, false)))
                     : heldBlockGroup.parts;
-            int steps = heldBlockGroup == null ? 0 : heldRotationSteps(heldBlockGroup, player);
+            boolean freeRotation = heldBlockGroup != null && heldBlockGroup.gestureRotationUsed;
+            Quaternionf releaseRotation = heldBlockGroup == null
+                    ? new Quaternionf()
+                    : heldBlockRotation(heldBlockGroup, player);
+            Quaternionf snappedRotation = freeRotation
+                    ? requiresHorizontalGroupRotation(parts)
+                    ? snapYawRotation(releaseRotation) : snapCubeRotation(releaseRotation)
+                    : null;
+            int steps = heldBlockGroup == null || freeRotation ? 0 : heldRotationSteps(heldBlockGroup, player);
             Vector releaseOffset = heldBlockGroup == null
-                    ? new Vector()
-                    : rotateVectorY(heldBlockGroup.rootVisualOffset,
-                    -yawDelta(heldBlockGroup.initialPlayerYaw, player.getLocation().getYaw()));
+                    ? new Vector() : releaseVisualOffset(heldBlockGroup, player);
             Location anchorLocation = entity.getLocation().clone().subtract(releaseOffset);
             boolean bedGroup = parts.size() == 2
                     && parts.stream().allMatch(part -> Bukkit.createBlockData(part.blockData) instanceof Bed);
@@ -1900,16 +2811,54 @@ public class Manager implements Listener {
             List<FallingBlock> fallingBlocks = new ArrayList<>();
             List<ItemStack> fallingVisualItems = new ArrayList<>();
             UUID groupId = UUID.randomUUID();
+            rotatedParts.addAll(rotateBlockParts(parts, freeRotation, snappedRotation, steps));
 
-            for (BlockPart part : parts) {
-                Vector offset = rotatePartOffset(part, steps);
-                BlockData data = orientBlockData(part, steps);
-                BlockPart rotatedPart = new BlockPart(
-                        (int) offset.getX(), (int) offset.getY(), (int) offset.getZ(),
-                        data.getAsString(), part.inventoryData, part.extraData, part.itemDisplay
-                );
-                rotatedParts.add(rotatedPart);
+            if (chest_attachment_enabled && heldBlockGroup != null && isSingleHeldChest(heldBlockGroup)) {
+                ChestMergeCandidate mergeCandidate = activeChestMergeCandidate(
+                        findChestMergeCandidates(heldBlockGroup, entity.getLocation()), entity.getLocation());
+                if (mergeCandidate != null && fallingBlockService.mergeChest(
+                        rotatedParts.getFirst(), mergeCandidate.chestBlock(),
+                        mergeCandidate.targetBlock(), mergeCandidate.side())) {
+                    for (Display display : heldBlockGroup.displays) {
+                        if (display.isValid()) display.remove();
+                    }
+                    entity.remove();
+                    Location mergeLocation = mergeCandidate.targetBlock().getLocation().add(0.5, 0.5, 0.5);
+                    player.getWorld().playSound(mergeLocation, Sound.BLOCK_AMETHYST_CLUSTER_BREAK, 1f, 2f);
+                    if (showReleaseEffect) {
+                        player.spawnParticle(Particle.CLOUD, mergeLocation, 10, 0.2, 0.2, 0.2, 0.02);
+                    }
+                    return null;
+                }
+            }
 
+            if (block_attachment_enabled) {
+                Location heldReleaseLocation = anchorLocation;
+                BlockAttachmentCandidate attachment = findBlockAttachmentCandidates(
+                                rotatedParts, heldReleaseLocation).stream()
+                        .filter(candidate -> isBlockEnteringSlot(heldReleaseLocation, candidate))
+                        .findFirst().orElse(null);
+                if (attachment != null && fallingBlockService.placeAttachedParts(
+                        rotatedParts, attachment.anchorBlock(), attachment.targetBlock(),
+                        attachment.face(), attachment.contactPart())) {
+                    if (heldBlockGroup != null) {
+                        for (Display display : heldBlockGroup.displays) {
+                            if (display.isValid()) display.remove();
+                        }
+                    }
+                    entity.remove();
+                    Location attachLocation = attachment.anchorBlock().getLocation().add(0.5, 0.5, 0.5);
+                    player.getWorld().playSound(attachLocation, Sound.BLOCK_AMETHYST_CLUSTER_BREAK, 1f, 2f);
+                    if (showReleaseEffect) {
+                        player.spawnParticle(Particle.CLOUD, attachLocation, 10, 0.2, 0.2, 0.2, 0.02);
+                    }
+                    return null;
+                }
+            }
+
+            for (BlockPart rotatedPart : rotatedParts) {
+                BlockData data = Bukkit.createBlockData(rotatedPart.blockData);
+                Vector offset = new Vector(rotatedPart.x, rotatedPart.y, rotatedPart.z);
                 Location spawnLocation = anchorLocation.clone().add(offset);
                 ItemStack fallingVisualItem = rotatedPart.itemDisplay ? createDisplayItem(rotatedPart, data) : null;
                 boolean hasFallingVisual = fallingVisualItem != null && !fallingVisualItem.getType().isAir();
@@ -1942,7 +2891,7 @@ public class Manager implements Listener {
         if (displayCapture != null && displayCapture.projectile) {
             Vector direction = player.getEyeLocation().getDirection().normalize();
             entity.setRotation(player.getEyeLocation().getYaw(), player.getEyeLocation().getPitch());
-            entity.setVelocity(direction.multiply(Math.max(displayCapture.velocity.length(), launch_power)));
+            entity.setVelocity(direction.multiply(Math.max(displayCapture.velocity.length(), gunValues(player).launchPower())));
         } else {
             entity.setVelocity(inheritedMomentum);
         }
@@ -1978,15 +2927,23 @@ public class Manager implements Listener {
     }
 
     private boolean isAllowEntityType(EntityType type) {
-        if (list_entities_mode == ListMode.DISABLED) return true;
-        boolean contains = list_entity_types.contains(type);
-        return list_entities_mode == ListMode.WHITELIST ? contains : !contains;
+        return isAllowEntityType(type, GravityGun.gravityGunSettings.read(null));
+    }
+
+    private boolean isAllowEntityType(EntityType type, GravityGunSettings.Values gun) {
+        if (gun.entityListMode() == ListMode.DISABLED) return true;
+        boolean contains = gun.entityTypes().contains(type);
+        return gun.entityListMode() == ListMode.WHITELIST ? contains : !contains;
     }
 
     private boolean isAllowMaterial(Material mat) {
-        if (list_blocks_mode == ListMode.DISABLED) return true;
-        boolean contains = list_block_types.contains(mat);
-        return list_blocks_mode == ListMode.WHITELIST ? contains : !contains;
+        return isAllowMaterial(mat, GravityGun.gravityGunSettings.read(null));
+    }
+
+    private boolean isAllowMaterial(Material mat, GravityGunSettings.Values gun) {
+        if (gun.blockListMode() == ListMode.DISABLED) return true;
+        boolean contains = gun.blockTypes().contains(mat);
+        return gun.blockListMode() == ListMode.WHITELIST ? contains : !contains;
     }
 
     @EventHandler
@@ -1994,7 +2951,8 @@ public class Manager implements Listener {
         if (e.getDamager() instanceof Player player) {
             Entity target = fallingBlockService.resolveVisual(e.getEntity());
             if (isGravityGun(player.getInventory().getItemInMainHand())) {
-                if (isAllowEntityType(target.getType()) && (allow_grab_player || !(target instanceof Player))) {
+                GravityGunSettings.Values gun = gunValues(player);
+                if (isAllowEntityType(target.getType(), gun) && (gun.allowPlayers() || !(target instanceof Player))) {
                     if (this.playerEntityMap.containsKey(player) && target.equals(this.playerEntityMap.get(player))) {
                         e.setCancelled(true);
                         launch(player);
@@ -2036,6 +2994,7 @@ public class Manager implements Listener {
     void onQuit(PlayerQuitEvent event) {
         Player player = event.getPlayer();
         release(player);
+        actionBarPlayers.remove(player);
         playerLastGrabTime.remove(player);
         playerLastMissSound.remove(player);
         playerGrabTime.remove(player);

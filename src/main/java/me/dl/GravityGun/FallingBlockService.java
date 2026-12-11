@@ -6,8 +6,10 @@ import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
 import org.bukkit.World;
 import org.bukkit.block.Block;
+import org.bukkit.block.BlockFace;
 import org.bukkit.block.data.Bisected;
 import org.bukkit.block.data.BlockData;
+import org.bukkit.block.data.type.Chest;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.FallingBlock;
 import org.bukkit.entity.ItemDisplay;
@@ -136,6 +138,121 @@ final class FallingBlockService {
 
     void registerGroup(UUID id, List<BlockPart> parts, List<FallingBlock> entities) {
         groups.put(id, new FallingBlockGroup(parts, entities));
+    }
+
+    boolean mergeChest(BlockPart carriedPart, Block existingBlock, Block targetBlock, BlockFace side) {
+        if (!targetBlock.getWorld().isChunkLoaded(targetBlock.getX() >> 4, targetBlock.getZ() >> 4)) return false;
+        BlockData carriedData = Bukkit.createBlockData(carriedPart.blockData);
+        BlockData existingData = existingBlock.getBlockData();
+        if (!(carriedData instanceof Chest carriedChest)
+                || !(existingData instanceof Chest existingChest)
+                || carriedChest.getType() != Chest.Type.SINGLE
+                || existingChest.getType() != Chest.Type.SINGLE
+                || carriedData.getMaterial() != existingData.getMaterial()
+                || !existingBlock.getRelative(side).equals(targetBlock)
+                || !targetBlock.getType().isAir()
+                || !targetBlock.getRelative(BlockFace.DOWN).getType().isSolid()
+                || !existingBlock.getRelative(BlockFace.DOWN).getType().isSolid()) {
+            return false;
+        }
+
+        BlockData originalExistingData = existingData.clone();
+        BlockData pairedExistingData = existingData.clone();
+        BlockData pairedCarriedData = carriedData.clone();
+        Chest existingPair = (Chest) pairedExistingData;
+        Chest carriedPair = (Chest) pairedCarriedData;
+        boolean carriedOnRight = side == rotateHorizontal(existingChest.getFacing(), 1);
+        Chest.Type expectedExistingType = carriedOnRight ? Chest.Type.LEFT : Chest.Type.RIGHT;
+        Chest.Type expectedCarriedType = carriedOnRight ? Chest.Type.RIGHT : Chest.Type.LEFT;
+        existingPair.setType(expectedExistingType);
+        carriedPair.setFacing(existingChest.getFacing());
+        carriedPair.setType(expectedCarriedType);
+
+        try {
+            existingBlock.setBlockData(pairedExistingData, false);
+            targetBlock.setBlockData(pairedCarriedData, false);
+
+            if (!(existingBlock.getBlockData() instanceof Chest actualExisting)
+                    || actualExisting.getType() != expectedExistingType
+                    || !(targetBlock.getBlockData() instanceof Chest actualCarried)
+                    || actualCarried.getType() != expectedCarriedType
+                    || actualExisting.getFacing() != actualCarried.getFacing()) {
+                rollbackChestMerge(existingBlock, targetBlock, originalExistingData);
+                return false;
+            }
+
+            if (!blockStateService.restoreInventoryImmediately(targetBlock, carriedPart.inventoryData)) {
+                rollbackChestMerge(existingBlock, targetBlock, originalExistingData);
+                return false;
+            }
+            blockStateService.restoreExtraData(targetBlock, carriedPart.extraData);
+            BlockPhysicsUpdates.updateNeighbors(plugin, List.of(existingBlock, targetBlock));
+            return true;
+        } catch (RuntimeException exception) {
+            rollbackChestMerge(existingBlock, targetBlock, originalExistingData);
+            plugin.getLogger().warning("Unable to merge carried chest at " + targetBlock.getLocation()
+                    + ": " + exception.getMessage());
+            return false;
+        }
+    }
+
+    boolean placeAttachedParts(List<BlockPart> parts, Block anchorBlock, Block targetBlock,
+                               BlockFace face, BlockPart contactPart) {
+        if (parts.isEmpty() || !anchorBlock.getWorld().equals(targetBlock.getWorld())
+                || !targetBlock.getType().isSolid()
+                || !targetBlock.getWorld().isChunkLoaded(targetBlock.getX() >> 4, targetBlock.getZ() >> 4)
+                || !anchorBlock.getRelative(contactPart.x, contactPart.y, contactPart.z)
+                .equals(targetBlock.getRelative(face))) return false;
+
+        List<Block> destinations = new java.util.ArrayList<>(parts.size());
+        Set<Block> uniqueDestinations = new java.util.HashSet<>();
+        for (BlockPart part : parts) {
+            Block destination = anchorBlock.getRelative(part.x, part.y, part.z);
+            if (!destination.getWorld().isChunkLoaded(destination.getX() >> 4, destination.getZ() >> 4)
+                    || !destination.getType().isAir()
+                    || !uniqueDestinations.add(destination)) return false;
+            destinations.add(destination);
+        }
+
+        try {
+            for (int index = 0; index < parts.size(); index++) {
+                destinations.get(index).setBlockData(Bukkit.createBlockData(parts.get(index).blockData), false);
+            }
+            for (int index = 0; index < parts.size(); index++) {
+                BlockPart part = parts.get(index);
+                if (!blockStateService.restoreInventoryImmediately(destinations.get(index), part.inventoryData)) {
+                    clearAttachedParts(destinations);
+                    return false;
+                }
+            }
+            for (int index = 0; index < parts.size(); index++) {
+                blockStateService.restoreExtraData(destinations.get(index), parts.get(index).extraData);
+            }
+            BlockPhysicsUpdates.updateNeighbors(plugin, destinations);
+            return true;
+        } catch (RuntimeException exception) {
+            clearAttachedParts(destinations);
+            plugin.getLogger().warning("Unable to attach block group at " + anchorBlock.getLocation()
+                    + ": " + exception.getMessage());
+            return false;
+        }
+    }
+
+    private void clearAttachedParts(List<Block> destinations) {
+        for (Block destination : destinations) destination.setType(Material.AIR, false);
+    }
+
+    private void rollbackChestMerge(Block existingBlock, Block targetBlock, BlockData originalExistingData) {
+        targetBlock.setType(Material.AIR, false);
+        existingBlock.setBlockData(originalExistingData, false);
+    }
+
+    private BlockFace rotateHorizontal(BlockFace face, int steps) {
+        BlockFace[] faces = {BlockFace.NORTH, BlockFace.EAST, BlockFace.SOUTH, BlockFace.WEST};
+        for (int index = 0; index < faces.length; index++) {
+            if (faces[index] == face) return faces[Math.floorMod(index + steps, faces.length)];
+        }
+        return face;
     }
 
     FallingBlockGroup group(String id) {
@@ -307,9 +424,10 @@ final class FallingBlockService {
             blockStateService.restoreInventory(target, part.inventoryData);
             blockStateService.restoreExtraData(target, part.extraData);
         }
-        for (BlockPart part : group.parts) {
-            landingBlock.getRelative(part.x, part.y, part.z).getState().update(true, true);
-        }
+        List<Block> placedBlocks = group.parts.stream()
+                .map(part -> landingBlock.getRelative(part.x, part.y, part.z))
+                .toList();
+        BlockPhysicsUpdates.updateNeighbors(plugin, placedBlocks);
         return true;
     }
 

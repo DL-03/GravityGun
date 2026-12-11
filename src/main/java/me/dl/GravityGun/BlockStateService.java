@@ -28,6 +28,7 @@ import org.bukkit.block.TileState;
 import org.bukkit.configuration.InvalidConfigurationException;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.entity.EntityType;
+import org.bukkit.inventory.Inventory;
 import org.bukkit.inventory.ItemStack;
 
 import java.util.ArrayList;
@@ -56,7 +57,7 @@ final class BlockStateService {
         if (!(state instanceof TileStateInventoryHolder inventoryHolder)) return null;
 
         YamlConfiguration config = new YamlConfiguration();
-        config.set("inventory", Arrays.asList(inventoryHolder.getSnapshotInventory().getContents()));
+        config.set("inventory", Arrays.asList(blockInventory(state, inventoryHolder).getContents()));
         return config.saveToString();
     }
 
@@ -65,7 +66,9 @@ final class BlockStateService {
             BlockState state = block.getState();
             if (!(state instanceof TileStateInventoryHolder inventoryHolder)) return true;
 
-            inventoryHolder.getSnapshotInventory().clear();
+            Inventory inventory = blockInventory(state, inventoryHolder);
+            inventory.clear();
+            if (state instanceof org.bukkit.block.Chest) return true;
             if (state.update(true, false)) return true;
 
             plugin.getLogger().warning("Unable to clear " + block.getType()
@@ -92,7 +95,16 @@ final class BlockStateService {
                         + ": block is no longer an inventory holder");
                 return false;
             }
-            inventoryHolder.getSnapshotInventory().setContents(contents.toArray(new ItemStack[0]));
+            Inventory inventory = blockInventory(state, inventoryHolder);
+            ItemStack[] capturedContents = contents.toArray(new ItemStack[0]);
+            if (capturedContents.length != inventory.getSize()) {
+                plugin.getLogger().warning("Unable to restore captured block inventory at " + block.getLocation()
+                        + ": captured size " + capturedContents.length + " does not match block inventory size "
+                        + inventory.getSize());
+                return false;
+            }
+            inventory.setContents(capturedContents);
+            if (state instanceof org.bukkit.block.Chest) return true;
             if (state.update(true, false)) return true;
 
             plugin.getLogger().warning("Unable to restore captured inventory at " + block.getLocation()
@@ -101,6 +113,11 @@ final class BlockStateService {
             plugin.getLogger().warning("Unable to restore a captured block inventory: " + exception.getMessage());
         }
         return false;
+    }
+
+    private Inventory blockInventory(BlockState state, TileStateInventoryHolder inventoryHolder) {
+        return state instanceof org.bukkit.block.Chest chest
+                ? chest.getBlockInventory() : inventoryHolder.getSnapshotInventory();
     }
 
     String serializeExtraData(BlockState state) {

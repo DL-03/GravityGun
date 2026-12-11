@@ -17,9 +17,21 @@ mechanics:
     range: 25.0
     force: 0.6
 
+  attachments:
+    blocks:
+      enabled: true # Snap held blocks/groups to valid solid block faces
+    chests:
+      enabled: true # Merge held chests with compatible single chests
+
   hold:
     max-time: 0.0
     display-interpolation-duration: 2 # Teleport interpolation duration in ticks for held display objects; 0 disables it
+    rotation:
+      mode: LOCKED # LOCKED, FREE_LOOK, or DISABLED
+      sensitivity: 1.0 # Camera-to-object rotation multiplier (0.1-2.0)
+      camera-lock-interval: 1 # Camera correction frequency in ticks for LOCKED mode (1-5)
+      gizmo:
+        enabled: true # Show a temporary colored Display-entity rotation guide to nearby players
     display-items:
       enabled: true # Hold dropped items as displays and preserve native projectile models
     distance:

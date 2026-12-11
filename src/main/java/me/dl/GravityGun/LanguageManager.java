@@ -22,6 +22,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -37,10 +38,10 @@ public class LanguageManager implements Listener {
     private final Set<String> pendingLanguageDownloads = ConcurrentHashMap.newKeySet();
 
     private final String GITHUB_BASE_URL = "https://raw.githubusercontent.com/DL-03/GravityGun/langs/";
-    public String serverLanguage = "en_us"; // Устанавливаем значение по умолчанию сразу
-    public final String DEFAULT_LANGUAGE = "en_us";
+    public String serverLanguage = LanguageResolver.DEFAULT_LANGUAGE; // Устанавливаем значение по умолчанию сразу
+    public final String DEFAULT_LANGUAGE = LanguageResolver.DEFAULT_LANGUAGE;
 
-    private final int REQUIRED_LANG_VERSION = 2;
+    private final int REQUIRED_LANG_VERSION = LanguageResolver.REQUIRED_LANGUAGE_VERSION;
 
     public LanguageManager(GravityGun plugin) {
         this.plugin = plugin;
@@ -50,7 +51,7 @@ public class LanguageManager implements Listener {
     public void setup() {
         // Убеждаемся, что значение из конфига не null и приводим к нужному формату
         String configLang = plugin.getConfig().getString("language", DEFAULT_LANGUAGE);
-        this.serverLanguage = (configLang != null ? configLang : DEFAULT_LANGUAGE).toLowerCase().replace('-', '_');
+        this.serverLanguage = LanguageResolver.normalizeOrDefault(configLang, DEFAULT_LANGUAGE);
 
         File langDir = new File(plugin.getDataFolder(), "langs");
         if (!langDir.exists()) langDir.mkdirs();
@@ -88,7 +89,9 @@ public class LanguageManager implements Listener {
 
     public void preLoadPlayerLanguage(Player player) {
         if (player == null) return;
-        String playerLocale = player.locale().toString().toLowerCase().replace('-', '_');
+        String playerLocale = LanguageResolver.normalize(player.locale().toString());
+        if (playerLocale == null) return;
+
         checkAndLoadLocalFile(playerLocale);
 
         if (!languageCache.containsKey(playerLocale) || isLangOutdated(playerLocale)) {
@@ -104,7 +107,38 @@ public class LanguageManager implements Listener {
             prepareInternalResource(langName);
         }
         if (file.exists()) {
-            languageCache.put(langName, YamlConfiguration.loadConfiguration(file));
+            YamlConfiguration config = YamlConfiguration.loadConfiguration(file);
+            mergeBundledLanguageDefaults(langName, config, file);
+            languageCache.put(langName, config);
+        }
+    }
+
+    private void mergeBundledLanguageDefaults(String langName, YamlConfiguration config, File file) {
+        try (InputStream resource = plugin.getResource("langs/" + langName + ".yml")) {
+            if (resource == null) return;
+            YamlConfiguration defaults = YamlConfiguration.loadConfiguration(
+                    new java.io.InputStreamReader(resource, java.nio.charset.StandardCharsets.UTF_8));
+            Map<String, Object> bundledValues = new LinkedHashMap<>();
+            for (String key : defaults.getKeys(true)) {
+                Object value = defaults.get(key);
+                if (value instanceof org.bukkit.configuration.ConfigurationSection) continue;
+                bundledValues.put(key, value);
+            }
+
+            boolean changed = false;
+            Map<String, Object> missing = LanguageResolver.missingMessages(bundledValues, config.getKeys(true));
+            for (Map.Entry<String, Object> entry : missing.entrySet()) {
+                config.set(entry.getKey(), entry.getValue());
+                changed = true;
+            }
+            if (LanguageResolver.isOutdated(config.getInt("version", 0), REQUIRED_LANG_VERSION)) {
+                config.set("version", REQUIRED_LANG_VERSION);
+                changed = true;
+            }
+            if (changed) config.save(file);
+        } catch (java.io.IOException exception) {
+            plugin.getLogger().log(Level.WARNING,
+                    "Unable to merge bundled language defaults for '" + langName + "'.", exception);
         }
     }
 
@@ -114,7 +148,7 @@ public class LanguageManager implements Listener {
         if (!file.exists()) return true;
 
         FileConfiguration config = YamlConfiguration.loadConfiguration(file);
-        return config.getInt("version", 0) < REQUIRED_LANG_VERSION;
+        return LanguageResolver.isOutdated(config.getInt("version", 0), REQUIRED_LANG_VERSION);
     }
 
     private void loadOrDownloadAsync(String langName) {
@@ -166,7 +200,7 @@ public class LanguageManager implements Listener {
             }
 
             FileConfiguration downloadedConfig = YamlConfiguration.loadConfiguration(temporaryFile);
-            if (downloadedConfig.getInt("version", 0) < REQUIRED_LANG_VERSION) {
+            if (LanguageResolver.isOutdated(downloadedConfig.getInt("version", 0), REQUIRED_LANG_VERSION)) {
                 plugin.getLogger().warning("Downloaded language pack '" + langName
                         + "' is outdated; using the local fallback.");
                 return false;
@@ -211,16 +245,14 @@ public class LanguageManager implements Listener {
     }
 
     public Component getMessage(Player player, String path, String def, TagResolver... resolvers) {
-        String lang = serverLanguage;
+        String playerLocale = null;
         List<TagResolver> finalResolvers = new ArrayList<>(List.of(resolvers));
 
         if (player != null) {
-            String playerLocale = player.locale().toString().toLowerCase().replace('-', '_');
+            playerLocale = LanguageResolver.normalize(player.locale().toString());
             checkAndLoadLocalFile(playerLocale);
 
-            if (languageCache.containsKey(playerLocale)) {
-                lang = playerLocale;
-            } else {
+            if (playerLocale != null && !languageCache.containsKey(playerLocale)) {
                 loadOrDownloadAsync(playerLocale);
             }
 
@@ -228,6 +260,8 @@ public class LanguageManager implements Listener {
             finalResolvers.add(Placeholder.component("displayname", player.displayName()));
         }
 
+        String lang = LanguageResolver.resolveLanguage(
+                playerLocale, serverLanguage, DEFAULT_LANGUAGE, languageCache.keySet());
         return getResultComponent(lang, path, def, finalResolvers.toArray(new TagResolver[0]));
     }
 
@@ -235,10 +269,11 @@ public class LanguageManager implements Listener {
         // Защита от NPE: если язык не указан, используем серверный
         if (language == null) return getResultComponent(serverLanguage, path, def, resolvers);
 
-        String langKey = language.toLowerCase().replace('-', '_');
+        String langKey = LanguageResolver.normalize(language);
         checkAndLoadLocalFile(langKey);
 
-        String lang = languageCache.containsKey(langKey) ? langKey : serverLanguage;
+        String lang = LanguageResolver.resolveLanguage(
+                langKey, serverLanguage, DEFAULT_LANGUAGE, languageCache.keySet());
         return getResultComponent(lang, path, def, resolvers);
     }
 
